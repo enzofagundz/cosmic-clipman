@@ -59,10 +59,12 @@ pub enum Message {
     PopupClosed(Id),
     Clip(ClipEvent, Option<Arc<tokio::sync::OwnedSemaphorePermit>>),
     ImageInspected {
+        captured_at: f64,
         result: Arc<Result<crate::images::ImageInput, String>>,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
     ImageValidated {
+        captured_at: f64,
         result: Arc<Result<crate::images::ValidatedImage, String>>,
         permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     },
@@ -716,17 +718,23 @@ impl cosmic::Application for App {
                     return Task::none();
                 };
                 let worker = self.image_worker.clone();
+                let captured_at = Self::now();
                 return cosmic::task::future(async move {
                     let result = worker
                         .run(move || crate::images::inspect(bytes, mime))
                         .await;
                     Message::ImageInspected {
+                        captured_at,
                         result: Arc::new(result),
                         permit,
                     }
                 });
             }
-            Message::ImageInspected { result, permit } => {
+            Message::ImageInspected {
+                captured_at,
+                result,
+                permit,
+            } => {
                 if self.shared.incognito() {
                     return Task::none();
                 }
@@ -750,6 +758,7 @@ impl cosmic::Application for App {
                         return cosmic::task::future(async move {
                             let result = worker.run(move || input.validate()).await;
                             Message::ImageValidated {
+                                captured_at,
                                 result: Arc::new(result),
                                 permit,
                             }
@@ -760,6 +769,7 @@ impl cosmic::Application for App {
                 return self.request_thumbnails();
             }
             Message::ImageValidated {
+                captured_at,
                 result,
                 permit: _permit,
             } => {
@@ -774,7 +784,7 @@ impl cosmic::Application for App {
                             .ok_or_else(|| "history unavailable".to_string())
                             .and_then(|store| {
                                 store
-                                    .insert_validated_image(validated, Self::now())
+                                    .insert_validated_image(validated, captured_at)
                                     .map_err(|err| err.to_string())
                             });
                         self.reload();

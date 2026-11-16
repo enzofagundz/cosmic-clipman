@@ -247,10 +247,7 @@ impl Store {
             if was_sensitive {
                 return Ok(Insert::Skipped);
             }
-            self.conn.execute(
-                "UPDATE entries SET accessed_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )?;
+            self.touch(id, now)?;
             return Ok(Insert::Bumped(id));
         }
         self.flush_pending_files()?;
@@ -483,7 +480,7 @@ impl Store {
 
     pub fn touch(&mut self, id: i64, now: f64) -> Result<()> {
         self.conn.execute(
-            "UPDATE entries SET accessed_at = ?1 WHERE id = ?2",
+            "UPDATE entries SET accessed_at = MAX(accessed_at, ?1) WHERE id = ?2",
             params![now, id],
         )?;
         Ok(())

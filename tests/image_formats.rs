@@ -742,3 +742,78 @@ fn png_animation_metadata_cannot_bypass_complete_animation_validation() {
     bytes.splice(33..33, control);
     assert!(cosmic_clipman::images::validate(bytes, "image/png".into()).is_err());
 }
+
+#[test]
+fn capture_acceptance_time_survives_inspection_validation_and_late_commit() {
+    use cosmic_clipman::app::Message;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_in(dir.path()).unwrap();
+    let inspected = Message::ImageInspected {
+        captured_at: 10.0,
+        result: Arc::new(Ok(cosmic_clipman::images::inspect(
+            encoded(ImageFormat::Png),
+            "image/png".into(),
+        )
+        .unwrap())),
+        permit: Arc::new(
+            Arc::new(tokio::sync::Semaphore::new(1))
+                .try_acquire_owned()
+                .unwrap(),
+        ),
+    };
+    store.insert_text("later text B", false, 20.0).unwrap();
+    let Message::ImageInspected {
+        captured_at,
+        result,
+        permit,
+    } = inspected
+    else {
+        unreachable!();
+    };
+    let validated = Message::ImageValidated {
+        captured_at,
+        result: Arc::new(Ok(result
+            .as_ref()
+            .as_ref()
+            .unwrap()
+            .clone()
+            .validate()
+            .unwrap())),
+        permit,
+    };
+    let Message::ImageValidated {
+        captured_at,
+        result,
+        ..
+    } = validated
+    else {
+        unreachable!();
+    };
+    store
+        .insert_validated_image(result.as_ref().as_ref().unwrap(), captured_at)
+        .unwrap();
+    let items = store.list(10).unwrap();
+    assert_eq!(items[0].text, "later text B");
+    assert!(items[1].image.is_some());
+    assert_eq!((items[1].created_at, items[1].accessed_at), (10.0, 10.0));
+}
+
+#[test]
+fn a_late_capture_duplicate_cannot_undo_a_more_recent_copy_touch() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_in(dir.path()).unwrap();
+    let bytes = encoded(ImageFormat::Png);
+    store.insert_image("image/png", &bytes, false, 1.0).unwrap();
+    let pending = cosmic_clipman::images::inspect(bytes, "image/png".into()).unwrap();
+    store.insert_text("later text B", false, 15.0).unwrap();
+    store.touch(1, 20.0).unwrap();
+    let validated = pending.validate().unwrap();
+    assert_eq!(
+        store.insert_validated_image(&validated, 10.0).unwrap(),
+        Insert::Bumped(1)
+    );
+    let items = store.list(10).unwrap();
+    assert_eq!(items[0].id, 1);
+    assert_eq!((items[0].created_at, items[0].accessed_at), (1.0, 20.0));
+}
