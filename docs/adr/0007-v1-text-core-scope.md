@@ -30,14 +30,17 @@ v1 is the text core:
 Phase 2, in this order: images (`image/*` to files `0600`, hash-named), then
 snippets with variable expansion.
 
-The image phase starts with the full PNG cycle, reusing the existing watcher,
-store and clipboard writer. One mixed offer produces one item: PNG takes
-precedence over text, but source secret marking or sensitive supported text
-rejects the whole offer first. Preserve original bytes across restarts, expose
+The image phase reuses the same watcher, store and clipboard writer for PNG,
+WebP, JPEG and GIF. One mixed offer produces one item, preferring
+PNG > WebP > JPEG > GIF > text, regardless of offered order. Source secret
+marking or sensitive supported text rejects the whole offer first, before
+receiving the selected image. Preserve original bytes across restarts, expose
 format/dimensions and a bounded static thumbnail, and retain the same history
 actions, Incognito mode and Self-copy handling. Text remains searchable; image
-items are excluded from textual search. JPEG, WebP and GIF follow in the next
-vertical slice; snippets and other excluded features are not part of this work.
+items are excluded from textual search. Animated GIF/WebP use only a first-frame
+static thumbnail; original animation bytes and MIME are restored for the
+destination to handle. Snippets and other excluded features are not part of
+this work.
 
 Deliberately out of scope, and listed with reasons in
 `docs/compatibility.md`: backup/restore UI, update checker, appearance and

@@ -29,6 +29,8 @@ const TEXT_MIME_TYPES: [&str; 4] = [
     "STRING",
 ];
 
+const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/webp", "image/jpeg", "image/gif"];
+
 const MAX_RESTARTS: u32 = 5;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
@@ -191,7 +193,11 @@ pub fn read_offer<R: std::io::Read>(
     {
         return None;
     }
-    if offered.iter().any(|mime| mime == "image/png") {
+    if let Some(image_mime) = IMAGE_MIME_TYPES
+        .iter()
+        .copied()
+        .find(|preferred| offered.iter().any(|mime| mime == preferred))
+    {
         for mime in TEXT_MIME_TYPES {
             if offered.iter().any(|offered| offered == mime) {
                 let bytes = read_limited(&mut receive(mime)?)?;
@@ -200,9 +206,9 @@ pub fn read_offer<R: std::io::Read>(
                 }
             }
         }
-        let bytes = read_limited(&mut receive("image/png")?)?;
+        let bytes = read_limited(&mut receive(image_mime)?)?;
         Some(Payload::Image {
-            mime: "image/png".into(),
+            mime: image_mime.into(),
             bytes,
         })
     } else {

@@ -13,7 +13,9 @@ term means here, not what it means in general.
 - **Clip item** — one row of the history: text or an image, with its content
   hash, pin flag, timestamps and sensitive flag. Image metadata includes MIME,
   dimensions and byte length; original bytes live in a private hash-named file.
-  Named `Item` in the code.
+  Supported images are PNG, JPEG, WebP and GIF. GIF/WebP animations remain in
+  the original bytes; the thumbnail is static and the Paste/Copy-only target
+  decides whether to play them. Named `Item` in the code.
 
 - **Content hash** — SHA-256 of the clip payload, stored `UNIQUE`. A second copy
   of the same payload bumps the existing row's `accessed_at` instead of

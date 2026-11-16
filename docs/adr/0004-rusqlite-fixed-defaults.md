@@ -42,8 +42,8 @@ sensitive timeout.
   rows. Block new sensitive pins and content search, including in-memory
   filtering; keep Paste, Copy-only, deletion and unpinning available.
 - Extend the existing store with image MIME, dimensions and byte length.
-  Original PNG bytes are stored unchanged in hash-named files, private from
-  creation (0600), inside an images directory private from creation (0700).
+  Original PNG, JPEG, WebP and GIF bytes are stored unchanged in hash-named files,
+  private from creation (0600), inside an images directory private from creation (0700).
   Database, lock and SQLite sidecars remain private. No externally supplied
   image paths are used.
 - Keep 500 unpinned items shared between text and images. Pinned items remain
@@ -54,6 +54,19 @@ sensitive timeout.
   Generate static RGBA thumbnails on demand, at most 256 pixels per edge,
   without enlarging small images or persisting thumbnail files. This is a
   processing bound, not a newly defined thumbnail byte budget.
+- Use the existing image decoder with only the four supported codecs enabled.
+  Match the offered MIME against the encoded format, require a complete JPEG
+  end marker and validate GIF/WebP container framing and all animation frame
+  bounds before pixel decoding. Reuse the already-transitive GIF parser in
+  skip-decoding mode to inspect frames within the canvas and bounded input
+  memory. Check WebP RIFF lengths, canvas/frame rectangles and embedded VP8/VP8L
+  dimensions, including later frames, before the native decoder can allocate
+  their pixel buffers.
+- Decode pixels only for the first frame of GIF/WebP, never collect/decode an
+  animation for thumbnails. Subsequent frames receive structural/header checks,
+  not full compressed-pixel verification. Retain animation bytes verbatim for
+  the destination application; do not re-encode, flatten or play them in the
+  popup. Existing byte, pixel, quota and privacy limits apply to all formats.
 - Evict oldest unpinned images by access time (then ID) when space is needed;
   reject the new image if pins prevent space. Fully validate/decode and stage
   the new private file before committing metadata, quota eviction and retention
