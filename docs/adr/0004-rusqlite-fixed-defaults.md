@@ -41,6 +41,34 @@ sensitive timeout.
   Preserve masks, existing pins and the current 30-second purge of unpinned
   rows. Block new sensitive pins and content search, including in-memory
   filtering; keep Paste, Copy-only, deletion and unpinning available.
+- Extend the existing store with image MIME, dimensions and byte length.
+  Original PNG bytes are stored unchanged in hash-named files, private from
+  creation (0600), inside an images directory private from creation (0700).
+  Database, lock and SQLite sidecars remain private. No externally supplied
+  image paths are used.
+- Keep 500 unpinned items shared between text and images. Pinned items remain
+  exempt by count. Images have fixed limits of 10 MiB per file, 40 million
+  decoded pixels and 250 MiB of retained original bytes including pinned images.
+  Validate MIME/content, dimensions and budget before decoding pixels or writing
+  files; bound decoder allocations even for compressed or animated inputs.
+  Generate static RGBA thumbnails on demand, at most 256 pixels per edge,
+  without enlarging small images or persisting thumbnail files. This is a
+  processing bound, not a newly defined thumbnail byte budget.
+- Evict oldest unpinned images by access time (then ID) when space is needed;
+  reject the new image if pins prevent space. Fully validate/decode and stage
+  the new private file before committing metadata, quota eviction and retention
+  together. Roll back failed database writes and remove their new file; never
+  delete old files before a successful metadata commit.
+- Queue deleted image hashes durably in the same SQLite transaction. Unlink
+  originals after commit, reporting failures and retrying pending cleanup before
+  further inserts and on restart. A failed unlink may leave pending disk bytes,
+  not a false successful deletion. Staging can transiently require one additional
+  input file beyond the retained-byte budget. Take a local single-store file
+  lock so restart recovery can safely remove interrupted staging/orphan files.
+  No persistent thumbnail files require separate cleanup.
+- Restore image bytes and their original MIME only after a bounded read and
+  hash verification; missing or changed files fail without writing a clipboard
+  replacement or starting Paste.
 
 ## Consequences
 

@@ -23,6 +23,7 @@ base64 = "0.23.1"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 futures = "0.3.34"
 i18n-embed-fl = "0.10"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 regex = "1.13.1"
 ron = "0.12.2"
 rusqlite = { version = "0.40.2", features = ["bundled"] }

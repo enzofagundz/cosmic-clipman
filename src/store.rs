@@ -8,24 +8,28 @@
 //! on the data directory and its files.
 
 use std::fs;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
-use sha2::{Digest, Sha256};
 
-use crate::domain::{Item, RETENTION_LIMIT};
+use crate::domain::{
+    IMAGE_BUDGET_BYTES, ImageInfo, Item, MAX_PAYLOAD_BYTES, Payload, RETENTION_LIMIT,
+};
 
 pub const DATA_DIR_NAME: &str = "cosmic-clipman";
 pub const DB_FILE_NAME: &str = "history.db";
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug)]
 pub enum StoreError {
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
     NoDataDir,
+    InvalidImage(&'static str),
 }
 
 impl std::fmt::Display for StoreError {
@@ -34,6 +38,7 @@ impl std::fmt::Display for StoreError {
             StoreError::Sqlite(err) => write!(f, "database error: {err}"),
             StoreError::Io(err) => write!(f, "data directory error: {err}"),
             StoreError::NoDataDir => write!(f, "no usable data directory"),
+            StoreError::InvalidImage(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -66,23 +71,56 @@ pub enum Insert {
 
 pub struct Store {
     conn: Connection,
+    dir: Option<PathBuf>,
+    _lock: Option<fs::File>,
 }
 
 impl Store {
     /// Open (creating if needed) the database inside `dir`, tightening the
     /// directory and file permissions.
     pub fn open_in(dir: &Path) -> Result<Self> {
-        fs::create_dir_all(dir)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir)?;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join("history.db.lock"))?;
+        lock.set_permissions(fs::Permissions::from_mode(0o600))?;
+        lock.try_lock()
+            .map_err(|_| std::io::Error::other("history is already open"))?;
         let path = dir.join(DB_FILE_NAME);
+        let database = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        database.set_permissions(fs::Permissions::from_mode(0o600))?;
         let conn = Connection::open(&path)?;
-        let store = Store { conn };
+        let images = dir.join("images");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&images)?;
+        fs::set_permissions(&images, fs::Permissions::from_mode(0o700))?;
+        let store = Store {
+            conn,
+            dir: Some(images),
+            _lock: Some(lock),
+        };
         store.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         tighten(&path);
         for sidecar in ["-wal", "-shm"] {
             tighten(&path.with_file_name(format!("{DB_FILE_NAME}{sidecar}")));
         }
         store.migrate()?;
+        store.flush_pending_files()?;
+        store.recover_image_files()?;
         Ok(store)
     }
 
@@ -97,6 +135,8 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let store = Store {
             conn: Connection::open_in_memory()?,
+            dir: None,
+            _lock: None,
         };
         store.migrate()?;
         Ok(store)
@@ -109,7 +149,8 @@ impl Store {
         if version >= SCHEMA_VERSION {
             return Ok(());
         }
-        self.conn.execute_batch(
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute_batch(
             "
             CREATE TABLE IF NOT EXISTS entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -127,8 +168,17 @@ impl Store {
                 ON entries(content_hash);
             ",
         )?;
-        self.conn
-            .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        if version < 2 {
+            tx.execute_batch(
+                "ALTER TABLE entries ADD COLUMN image_mime TEXT;
+                 ALTER TABLE entries ADD COLUMN image_width INTEGER;
+                 ALTER TABLE entries ADD COLUMN image_height INTEGER;
+                 ALTER TABLE entries ADD COLUMN image_bytes INTEGER;
+                 CREATE TABLE pending_files (content_hash TEXT PRIMARY KEY);",
+            )?;
+        }
+        tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -136,7 +186,7 @@ impl Store {
         if sensitive || crate::sensitive::is_sensitive(text) {
             return Ok(Insert::Skipped);
         }
-        let hash = hex(Sha256::digest(text.as_bytes()));
+        let hash = crate::domain::content_hash(text.as_bytes());
         let existing: Option<(i64, bool)> = self
             .conn
             .query_row(
@@ -155,20 +205,148 @@ impl Store {
             )?;
             return Ok(Insert::Bumped(id));
         }
-        self.conn.execute(
+        self.flush_pending_files()?;
+        let tx = self.conn.transaction()?;
+        tx.execute(
             "INSERT INTO entries
              (content_type, content_text, content_hash, pinned, sensitive, created_at, accessed_at)
              VALUES ('text', ?1, ?2, 0, ?3, ?4, ?4)",
             params![text, hash, i64::from(sensitive), now],
         )?;
-        let id = self.conn.last_insert_rowid();
-        self.prune(RETENTION_LIMIT)?;
+        let id = tx.last_insert_rowid();
+        queue_delete(&tx, &retention_victims(&tx, RETENTION_LIMIT)?)?;
+        tx.commit()?;
+        self.flush_pending_files()?;
         Ok(Insert::New(id))
+    }
+
+    pub fn insert_image(
+        &mut self,
+        mime: &str,
+        bytes: &[u8],
+        sensitive: bool,
+        now: f64,
+    ) -> Result<Insert> {
+        if sensitive {
+            return Ok(Insert::Skipped);
+        }
+        let (width, height) = crate::images::dimensions(bytes, mime)?;
+        self.flush_pending_files()?;
+        let hash = crate::domain::content_hash(bytes);
+        let existing: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM entries WHERE content_hash = ?1 AND content_type = 'image'",
+                params![hash],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(id) = existing {
+            self.restore(id)?;
+            self.touch(id, now)?;
+            return Ok(Insert::Bumped(id));
+        }
+        let victims = self.budget_victims(bytes.len() as u64)?;
+        crate::images::thumbnail(bytes, mime)?;
+        let dir = self.dir.as_ref().ok_or(StoreError::NoDataDir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".image-")
+            .tempfile_in(dir)?;
+        file.write_all(bytes)?;
+        file.as_file().sync_all()?;
+        let path = dir.join(&hash);
+        file.persist_noclobber(&path)
+            .map_err(|err| StoreError::Io(err.error))?;
+        let result = (|| -> Result<i64> {
+            let tx = self.conn.transaction()?;
+            tx.execute(
+                "INSERT INTO entries
+                 (content_type, content_hash, created_at, accessed_at, image_mime,
+                  image_width, image_height, image_bytes)
+                 VALUES ('image', ?1, ?2, ?2, ?3, ?4, ?5, ?6)",
+                params![hash, now, mime, width, height, bytes.len() as i64],
+            )?;
+            let id = tx.last_insert_rowid();
+            queue_delete(&tx, &victims)?;
+            queue_delete(&tx, &retention_victims(&tx, RETENTION_LIMIT)?)?;
+            tx.commit()?;
+            Ok(id)
+        })();
+        let id = match result {
+            Ok(id) => id,
+            Err(err) => {
+                fs::remove_file(path)?;
+                return Err(err);
+            }
+        };
+        self.flush_pending_files()?;
+        Ok(Insert::New(id))
+    }
+
+    fn budget_victims(&self, bytes: u64) -> Result<Vec<i64>> {
+        let total: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(image_bytes), 0) FROM entries WHERE content_type = 'image'",
+            [],
+            |row| row.get(0),
+        )?;
+        let mut required = (total as u64 + bytes).saturating_sub(IMAGE_BUDGET_BYTES);
+        let mut victims = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT id, image_bytes FROM entries WHERE content_type = 'image' AND pinned = 0
+             ORDER BY accessed_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)))?;
+        for row in rows {
+            if required == 0 {
+                break;
+            }
+            let (id, size) = row?;
+            required = required.saturating_sub(size as u64);
+            victims.push(id);
+        }
+        if required > 0 {
+            return Err(StoreError::InvalidImage(
+                "image budget exhausted by pinned items",
+            ));
+        }
+        Ok(victims)
+    }
+
+    pub fn restore(&self, id: i64) -> Result<Payload> {
+        let item = self
+            .get(id)?
+            .ok_or(StoreError::InvalidImage("history item unavailable"))?;
+        let Some(image) = item.image else {
+            return Ok(Payload::Text(item.text));
+        };
+        let path = image_path(self.dir.as_deref(), &image.hash)?;
+        if !fs::symlink_metadata(&path)?.file_type().is_file() {
+            return Err(StoreError::InvalidImage("image file unavailable"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(path)?
+            .take(MAX_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_PAYLOAD_BYTES || crate::domain::content_hash(&bytes) != image.hash {
+            return Err(StoreError::InvalidImage("image file changed"));
+        }
+        Ok(Payload::Image {
+            mime: image.mime,
+            bytes,
+        })
+    }
+
+    pub fn thumbnail(&self, id: i64) -> Result<crate::images::Thumbnail> {
+        match self.restore(id)? {
+            Payload::Image { mime, bytes } => crate::images::thumbnail(&bytes, &mime),
+            Payload::Text(_) => Err(StoreError::InvalidImage("not an image")),
+        }
     }
 
     pub fn list(&self, limit: i64) -> Result<Vec<Item>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, content_text, pinned, sensitive, created_at, accessed_at
+            "SELECT id, content_text, pinned, sensitive, created_at, accessed_at,
+                    content_hash, image_mime, image_width, image_height, image_bytes
              FROM entries
              ORDER BY pinned DESC, accessed_at DESC
              LIMIT ?1",
@@ -184,7 +362,8 @@ impl Store {
             .replace('%', "\\%")
             .replace('_', "\\_");
         let mut stmt = self.conn.prepare(
-            "SELECT id, content_text, pinned, sensitive, created_at, accessed_at
+            "SELECT id, content_text, pinned, sensitive, created_at, accessed_at,
+                    content_hash, image_mime, image_width, image_height, image_bytes
              FROM entries
              WHERE content_type = 'text' AND sensitive = 0 AND content_text LIKE ?1 ESCAPE '\\'
              ORDER BY pinned DESC, accessed_at DESC
@@ -198,7 +377,8 @@ impl Store {
         let item = self
             .conn
             .query_row(
-                "SELECT id, content_text, pinned, sensitive, created_at, accessed_at
+                "SELECT id, content_text, pinned, sensitive, created_at, accessed_at,
+                        content_hash, image_mime, image_width, image_height, image_bytes
                  FROM entries WHERE id = ?1",
                 params![id],
                 row_to_item,
@@ -224,26 +404,30 @@ impl Store {
     }
 
     pub fn delete(&mut self, id: i64) -> Result<bool> {
-        let removed = self
-            .conn
-            .execute("DELETE FROM entries WHERE id = ?1", params![id])?;
-        Ok(removed > 0)
+        Ok(self.delete_ids(&[id])? > 0)
     }
 
     pub fn clear_unpinned(&mut self) -> Result<usize> {
-        Ok(self
+        let ids = self
             .conn
-            .execute("DELETE FROM entries WHERE pinned = 0", [])?)
+            .prepare("SELECT id FROM entries WHERE pinned = 0")?
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        self.delete_ids(&ids)
     }
 
     /// Delete sensitive clips older than the timeout. Pinned items are kept,
     /// because a pin means "keep this" — often a clip the detector got wrong.
     pub fn purge_expired_sensitive(&mut self, now: f64, timeout_secs: i64) -> Result<usize> {
         let cutoff = now - timeout_secs as f64;
-        Ok(self.conn.execute(
-            "DELETE FROM entries WHERE sensitive = 1 AND pinned = 0 AND created_at < ?1",
-            params![cutoff],
-        )?)
+        let ids = self
+            .conn
+            .prepare(
+                "SELECT id FROM entries WHERE sensitive = 1 AND pinned = 0 AND created_at < ?1",
+            )?
+            .query_map(params![cutoff], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<i64>, _>>()?;
+        self.delete_ids(&ids)
     }
 
     pub fn count(&self) -> Result<i64> {
@@ -254,38 +438,122 @@ impl Store {
 
     /// Keep the newest `limit` unpinned items, deleting older ones.
     pub fn prune(&mut self, limit: i64) -> Result<usize> {
-        let total: i64 =
-            self.conn
-                .query_row("SELECT COUNT(*) FROM entries WHERE pinned = 0", [], |row| {
-                    row.get(0)
-                })?;
-        if total <= limit {
-            return Ok(0);
+        let ids = retention_victims(&self.conn, limit)?;
+        self.delete_ids(&ids)
+    }
+
+    fn delete_ids(&mut self, ids: &[i64]) -> Result<usize> {
+        self.flush_pending_files()?;
+        let tx = self.conn.transaction()?;
+        let removed = queue_delete(&tx, ids)?;
+        tx.commit()?;
+        self.flush_pending_files()?;
+        Ok(removed)
+    }
+
+    fn flush_pending_files(&self) -> Result<()> {
+        let hashes = self
+            .conn
+            .prepare("SELECT content_hash FROM pending_files")?
+            .query_map([], |row| row.get(0))?
+            .collect::<std::result::Result<Vec<String>, _>>()?;
+        for hash in hashes {
+            let path = image_path(self.dir.as_deref(), &hash)?;
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err.into()),
+            }
+            self.conn.execute(
+                "DELETE FROM pending_files WHERE content_hash = ?1",
+                params![hash],
+            )?;
         }
-        let excess = total - limit;
-        Ok(self.conn.execute(
-            "DELETE FROM entries WHERE id IN (
-                 SELECT id FROM entries WHERE pinned = 0
-                 ORDER BY accessed_at ASC LIMIT ?1
-             )",
-            params![excess],
-        )?)
+        Ok(())
+    }
+
+    fn recover_image_files(&self) -> Result<()> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let hash = name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            if !hash && !name.starts_with(".image-") {
+                continue;
+            }
+            let live: bool = self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM entries WHERE content_type = 'image' AND content_hash = ?1)",
+                params![name], |row| row.get(0),
+            )?;
+            if !live {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        Ok(())
     }
 }
 
+fn retention_victims(conn: &Connection, limit: i64) -> Result<Vec<i64>> {
+    let total: i64 =
+        conn.query_row("SELECT COUNT(*) FROM entries WHERE pinned = 0", [], |row| {
+            row.get(0)
+        })?;
+    let ids = conn
+        .prepare(
+            "SELECT id FROM entries WHERE pinned = 0 ORDER BY accessed_at ASC, id ASC LIMIT ?1",
+        )?
+        .query_map(params![(total - limit).max(0)], |row| row.get(0))?
+        .collect::<std::result::Result<Vec<i64>, _>>()?;
+    Ok(ids)
+}
+
+fn queue_delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
+    let mut removed = 0;
+    for id in ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO pending_files SELECT content_hash FROM entries
+             WHERE id = ?1 AND content_type = 'image'",
+            params![id],
+        )?;
+        removed += conn.execute("DELETE FROM entries WHERE id = ?1", params![id])?;
+    }
+    Ok(removed)
+}
+
+fn image_path(dir: Option<&Path>, hash: &str) -> Result<PathBuf> {
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(StoreError::InvalidImage("invalid image hash"));
+    }
+    Ok(dir.ok_or(StoreError::NoDataDir)?.join(hash))
+}
+
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {
+    let image = row
+        .get::<_, Option<String>>(7)?
+        .map(|mime| {
+            Ok::<_, rusqlite::Error>(ImageInfo {
+                hash: row.get(6)?,
+                mime,
+                width: row.get(8)?,
+                height: row.get(9)?,
+                byte_len: row.get::<_, i64>(10)? as u64,
+            })
+        })
+        .transpose()?;
     Ok(Item {
         id: row.get(0)?,
         text: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+        image,
         pinned: row.get::<_, i64>(2)? != 0,
         sensitive: row.get::<_, i64>(3)? != 0,
         created_at: row.get(4)?,
         accessed_at: row.get(5)?,
     })
-}
-
-fn hex(bytes: impl AsRef<[u8]>) -> String {
-    bytes.as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn tighten(path: &Path) {

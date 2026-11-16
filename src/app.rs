@@ -190,8 +190,15 @@ impl App {
     }
 
     fn copy_task(&mut self, id: i64, then_paste: bool) -> Task<cosmic::Action<Message>> {
-        let Some(item) = self.item(id) else {
+        let Some(store) = &self.store else {
             return Task::none();
+        };
+        let payload = match store.restore(id) {
+            Ok(payload) => payload,
+            Err(err) => {
+                self.status = Some(err.to_string());
+                return Task::none();
+            }
         };
         if let Some(store) = &mut self.store
             && let Err(err) = store.touch(id, Self::now())
@@ -206,7 +213,7 @@ impl App {
             self.paste.arm()
         });
         let write = cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || watcher::set_text(&item.text))
+            let result = tokio::task::spawn_blocking(move || watcher::set_payload(&payload))
                 .await
                 .unwrap_or_else(|err| Err(format!("clipboard worker failed: {err}")));
             Message::ClipboardWritten { epoch, result }
@@ -533,6 +540,17 @@ impl cosmic::Application for App {
                 }
                 if let Some(store) = &mut self.store
                     && let Err(err) = store.insert_text(&text, false, Self::now())
+                {
+                    self.status = Some(err.to_string());
+                }
+                self.reload();
+            }
+            Message::Clip(ClipEvent::Image { mime, bytes }) => {
+                if self.shared.incognito() {
+                    return Task::none();
+                }
+                if let Some(store) = &mut self.store
+                    && let Err(err) = store.insert_image(&mime, &bytes, false, Self::now())
                 {
                     self.status = Some(err.to_string());
                 }

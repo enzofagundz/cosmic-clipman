@@ -10,12 +10,15 @@ term means here, not what it means in general.
 - **Applet button** — the icon the panel draws for the applet (`AppModel::view`).
   Clicking it toggles the popup.
 
-- **Clip item** — one row of the history: a text payload with its content hash,
-  pin flag, timestamps and sensitive flag. Named `Item` in the code.
+- **Clip item** — one row of the history: text or an image, with its content
+  hash, pin flag, timestamps and sensitive flag. Image metadata includes MIME,
+  dimensions and byte length; original bytes live in a private hash-named file.
+  Named `Item` in the code.
 
 - **Content hash** — SHA-256 of the clip payload, stored `UNIQUE`. A second copy
   of the same payload bumps the existing row's `accessed_at` instead of
-  inserting a duplicate.
+  inserting a duplicate. Rejected sensitive captures never refresh legacy
+  sensitive rows.
 
 - **History** — the ordered set of clip items, pinned first, then by
   `accessed_at` descending.
@@ -28,6 +31,7 @@ term means here, not what it means in general.
 
 - **Pinned item** — a clip item the user marked to keep. Pinned items are
   exempt from the retention limit and from the timed purge of sensitive clips.
+  Pinned images still count toward the image byte budget.
 
 - **Popup** — the window the applet opens under its panel button. Search field,
   grouped history list, actions and the incognito toggle live here.
@@ -50,7 +54,8 @@ term means here, not what it means in general.
   install mode writes it. See `docs/adr/0009-shortcut-installed-by-cli.md`.
 
 - **Retention limit** — the maximum number of unpinned items kept; older
-  unpinned items beyond it are pruned on insert. Fixed at 500 in v1. See
+  unpinned items beyond it are pruned on insert. Fixed at 500 shared between
+  text and images. See
   `docs/adr/0004-rusqlite-fixed-defaults.md`.
 
 - **Self-copy** — a clipboard change this applet caused by putting an item back

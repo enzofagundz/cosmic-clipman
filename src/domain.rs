@@ -3,6 +3,7 @@
 //! Clipboard history types and the rules that do not need a database.
 
 use chrono::{DateTime, Datelike, Local};
+use sha2::{Digest, Sha256};
 
 use crate::fl;
 
@@ -13,6 +14,40 @@ pub const SENSITIVE_TIMEOUT_SECS: i64 = 30;
 /// Same limit as the original, in UTF-8 bytes.
 pub const MAX_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    Text(String),
+    Image { mime: String, bytes: Vec<u8> },
+}
+
+impl Payload {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Image { bytes, .. } => bytes,
+        }
+    }
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+pub const IMAGE_BUDGET_BYTES: u64 = 250 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub hash: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+}
+
 /// How much of a clip the popup shows before eliding.
 pub const PREVIEW_CHARS: usize = 200;
 
@@ -21,6 +56,7 @@ pub const PREVIEW_CHARS: usize = 200;
 pub struct Item {
     pub id: i64,
     pub text: String,
+    pub image: Option<ImageInfo>,
     pub pinned: bool,
     pub sensitive: bool,
     pub created_at: f64,
@@ -34,12 +70,18 @@ impl Item {
         if self.sensitive {
             return fl!("sensitive");
         }
+        if let Some(image) = &self.image {
+            return format!("{} · {} × {}", image.mime, image.width, image.height);
+        }
         preview(&self.text)
     }
 
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        query.is_empty() || (!self.sensitive && self.text.to_lowercase().contains(&query))
+        query.is_empty()
+            || (self.image.is_none()
+                && !self.sensitive
+                && self.text.to_lowercase().contains(&query))
     }
 
     pub fn age_seconds(&self, now: f64) -> i64 {
@@ -124,6 +166,7 @@ mod tests {
         Item {
             id: seconds_ago,
             text: format!("clip {seconds_ago}"),
+            image: None,
             pinned,
             sensitive,
             created_at: stamp,

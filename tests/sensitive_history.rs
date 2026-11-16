@@ -104,11 +104,10 @@ fn heuristic_sensitive_text_rejects_a_mixed_offer_before_history() {
     }
     assert!(store.list(10).unwrap().is_empty());
     assert!(std::fs::read_dir(dir.path()).unwrap().all(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with("history.db")
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        name.to_string_lossy().starts_with("history.db")
+            || (name == "images" && std::fs::read_dir(entry.path()).unwrap().next().is_none())
     }));
 }
 

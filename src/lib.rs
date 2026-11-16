@@ -4,6 +4,7 @@ pub mod app;
 pub mod dbus;
 pub mod domain;
 pub mod i18n;
+pub mod images;
 pub mod inject;
 pub mod notify;
 pub mod paste;
