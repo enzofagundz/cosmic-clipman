@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +37,9 @@ pub struct App {
     popup: Option<Id>,
     store: Option<Store>,
     items: Vec<Item>,
+    thumbnails: HashMap<i64, cosmic::iced::widget::image::Handle>,
+    thumbnail_pending: HashSet<i64>,
+    thumbnail_failed: HashSet<i64>,
     query: String,
     search_id: widget::Id,
     selected: usize,
@@ -72,6 +76,7 @@ pub enum Message {
     PasteResult(Result<(), String>),
     PasteFailureNotified,
     Tick,
+    ThumbnailLoaded(i64, Result<crate::images::Thumbnail, String>),
 }
 
 impl App {
@@ -85,7 +90,18 @@ impl App {
     fn reload(&mut self) {
         if let Some(store) = &self.store {
             match store.list(RETENTION_LIMIT) {
-                Ok(items) => self.items = items,
+                Ok(items) => {
+                    self.items = items;
+                    let live: HashSet<i64> = self
+                        .items
+                        .iter()
+                        .filter(|item| item.image.is_some())
+                        .map(|item| item.id)
+                        .collect();
+                    self.thumbnails.retain(|id, _| live.contains(id));
+                    self.thumbnail_pending.retain(|id| live.contains(id));
+                    self.thumbnail_failed.retain(|id| live.contains(id));
+                }
                 Err(err) => self.status = Some(err.to_string()),
             }
         }
@@ -95,6 +111,47 @@ impl App {
         } else if self.selected >= count {
             self.selected = count - 1;
         }
+    }
+
+    fn request_thumbnails(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(store) = &self.store else {
+            return Task::none();
+        };
+        let ids = self
+            .items
+            .iter()
+            .filter(|item| item.image.is_some())
+            .map(|item| item.id)
+            .filter(|id| {
+                !self.thumbnails.contains_key(id)
+                    && !self.thumbnail_pending.contains(id)
+                    && !self.thumbnail_failed.contains(id)
+            })
+            .take(32)
+            .collect::<Vec<_>>();
+        let requests = ids
+            .into_iter()
+            .map(|id| {
+                self.thumbnail_pending.insert(id);
+                let payload = store.restore(id).map_err(|err| err.to_string());
+                cosmic::task::future(async move {
+                    let result = match payload {
+                        Ok(crate::domain::Payload::Image { mime, bytes }) => {
+                            tokio::task::spawn_blocking(move || {
+                                crate::images::thumbnail(&bytes, &mime)
+                            })
+                            .await
+                            .map_err(|err| err.to_string())
+                            .and_then(|result| result.map_err(|err| err.to_string()))
+                        }
+                        Ok(crate::domain::Payload::Text(_)) => Err("not an image".into()),
+                        Err(err) => Err(err),
+                    };
+                    Message::ThumbnailLoaded(id, result)
+                })
+            })
+            .collect::<Vec<_>>();
+        Task::batch(requests)
     }
 
     /// Items matching the current search, in display order.
@@ -363,6 +420,9 @@ impl cosmic::Application for App {
             popup: None,
             store,
             items: Vec::new(),
+            thumbnails: HashMap::new(),
+            thumbnail_pending: HashSet::new(),
+            thumbnail_failed: HashSet::new(),
             query: String::new(),
             search_id: widget::Id::new("clipman-search"),
             selected: 0,
@@ -374,7 +434,8 @@ impl cosmic::Application for App {
             confirm_clear: false,
         };
         app.reload();
-        (app, Task::none())
+        let task = app.request_thumbnails();
+        (app, task)
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
@@ -415,16 +476,34 @@ impl cosmic::Application for App {
                     last_group = Some(group);
                 }
                 for item in rows {
+                    let mut cells: Vec<Element<'_, Message>> = Vec::new();
+                    if item.image.is_some() {
+                        let thumbnail = self
+                            .thumbnails
+                            .get(&item.id)
+                            .map(|handle| {
+                                widget::image(handle.clone())
+                                    .width(Length::Fixed(48.0))
+                                    .height(Length::Fixed(48.0))
+                                    .into()
+                            })
+                            .unwrap_or_else(|| {
+                                widget::container(widget::text::body("▧"))
+                                    .width(Length::Fixed(48.0))
+                                    .height(Length::Fixed(48.0))
+                                    .center_x(Length::Fixed(48.0))
+                                    .center_y(Length::Fixed(48.0))
+                                    .into()
+                            });
+                        cells.push(thumbnail);
+                    }
                     let preview = widget::text::body(item.preview())
                         .width(Length::Fill)
                         .wrapping(Wrapping::None)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-                    let row = widget::row(vec![
-                        preview.into(),
-                        widget::text::caption(Self::row_meta(item)).into(),
-                    ])
-                    .spacing(8)
-                    .align_y(Alignment::Center);
+                    cells.push(preview.into());
+                    cells.push(widget::text::caption(Self::row_meta(item)).into());
+                    let row = widget::row(cells).spacing(8).align_y(Alignment::Center);
                     list = list.add(
                         widget::list::button(row)
                             .on_press(Message::Activate(Some(item.id)))
@@ -555,6 +634,7 @@ impl cosmic::Application for App {
                     self.status = Some(err.to_string());
                 }
                 self.reload();
+                return self.request_thumbnails();
             }
             Message::Clip(ClipEvent::Failed(err)) => self.status = Some(err),
             Message::Query(query) => {
@@ -623,6 +703,31 @@ impl cosmic::Application for App {
             }
             Message::PasteResult(Ok(())) => self.status = None,
             Message::PasteFailureNotified => {}
+            Message::ThumbnailLoaded(id, result) => {
+                self.thumbnail_pending.remove(&id);
+                let mut task = Task::none();
+                match result {
+                    Ok(thumbnail) if self.items.iter().any(|item| item.id == id) => {
+                        self.thumbnails.insert(
+                            id,
+                            cosmic::iced::widget::image::Handle::from_rgba(
+                                thumbnail.width,
+                                thumbnail.height,
+                                thumbnail.rgba,
+                            ),
+                        );
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.thumbnail_failed.insert(id);
+                        self.status = Some(err);
+                    }
+                }
+                if self.thumbnail_pending.is_empty() {
+                    task = self.request_thumbnails();
+                }
+                return task;
+            }
             Message::Tick => self.purge_sensitive(),
         }
         Task::none()
