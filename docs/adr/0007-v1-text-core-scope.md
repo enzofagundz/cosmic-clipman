@@ -39,8 +39,11 @@ format/dimensions and a bounded static thumbnail, and retain the same history
 actions, Incognito mode and Self-copy handling. Text remains searchable; image
 items are excluded from textual search. Animated GIF/WebP use only a first-frame
 static thumbnail; original animation bytes and MIME are restored for the
-destination to handle. Snippets and other excluded features are not part of
-this work.
+destination to handle. Validation checks all compressed frames, discards their
+buffers, and rejects animation work above 40 million cumulative canvas pixels.
+Inspection, validation and thumbnail work are serialized with bounded admission;
+the popup does not read, hash or decode thumbnail files. Snippets and other
+excluded features are not part of this work.
 
 Deliberately out of scope, and listed with reasons in
 `docs/compatibility.md`: backup/restore UI, update checker, appearance and

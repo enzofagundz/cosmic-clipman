@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::{SinkExt, channel::mpsc::Sender};
 use wl_clipboard_rs::copy::{MimeType, Options, Source};
 use wl_clipboard_rs::paste::Seat;
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
@@ -98,18 +98,19 @@ impl Gate {
 
 /// Start the watcher on a detached thread. Fatal errors are reported once as
 /// [`ClipEvent::Failed`] after the retry budget is spent.
-pub fn spawn(shared: Arc<Shared>, sender: UnboundedSender<ClipEvent>) {
+pub fn spawn(shared: Arc<Shared>, mut sender: Sender<ClipEvent>) {
     thread::Builder::new()
         .name("clipboard-watcher".into())
         .spawn(move || {
             let mut attempts = 0;
             loop {
-                match watch_once(&shared, &sender) {
+                match watch_once(&shared, &mut sender) {
                     Ok(()) => return,
                     Err(err) => {
                         attempts += 1;
                         if attempts > MAX_RESTARTS {
-                            let _ = sender.unbounded_send(ClipEvent::Failed(err));
+                            let _ =
+                                futures::executor::block_on(sender.send(ClipEvent::Failed(err)));
                             return;
                         }
                         thread::sleep(RESTART_DELAY);
@@ -120,7 +121,7 @@ pub fn spawn(shared: Arc<Shared>, sender: UnboundedSender<ClipEvent>) {
         .expect("spawn the clipboard watcher thread");
 }
 
-fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<(), String> {
+fn watch_once(shared: &Shared, sender: &mut Sender<ClipEvent>) -> Result<(), String> {
     let mut watcher = Watcher::new(ClipboardType::Regular, Seat::Unspecified)
         .map_err(|err| format!("clipboard watch failed: {err}"))?;
     let mut gate = Gate::default();
@@ -145,18 +146,21 @@ fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<()
                 mut offer,
                 ..
             } => {
-                let Some(payload) =
-                    capture_offer(shared, &mut gate, Instant::now(), &mime_types, |mime| {
-                        offer.receive(mime).ok()
-                    })
-                else {
-                    continue;
+                let event = match capture_offer_checked(
+                    shared,
+                    &mut gate,
+                    Instant::now(),
+                    &mime_types,
+                    |mime| offer.receive(mime).ok(),
+                ) {
+                    Ok(Some(Payload::Text(text))) => ClipEvent::Text(text),
+                    Ok(Some(Payload::Image { mime, bytes })) => ClipEvent::Image { mime, bytes },
+                    Ok(None) => continue,
+                    Err(err) => ClipEvent::Failed(err),
                 };
-                let event = match payload {
-                    Payload::Text(text) => ClipEvent::Text(text),
-                    Payload::Image { mime, bytes } => ClipEvent::Image { mime, bytes },
-                };
-                let _ = sender.unbounded_send(event);
+                if futures::executor::block_on(sender.send(event)).is_err() {
+                    return Ok(());
+                }
             }
             ClipboardEvent::Cleared { .. } => continue,
         }
@@ -223,12 +227,34 @@ pub fn capture_offer<R: std::io::Read>(
     offered: &[String],
     receive: impl FnMut(&str) -> Option<R>,
 ) -> Option<Payload> {
+    capture_offer_checked(shared, gate, now, offered, receive)
+        .ok()
+        .flatten()
+}
+
+fn capture_offer_checked<R: std::io::Read>(
+    shared: &Shared,
+    gate: &mut Gate,
+    now: Instant,
+    offered: &[String],
+    receive: impl FnMut(&str) -> Option<R>,
+) -> Result<Option<Payload>, String> {
     if shared.incognito() || shared.consume_self_copy(now) {
-        return None;
+        return Ok(None);
     }
-    let payload = read_offer(offered, receive)?;
-    let hash = crate::domain::content_hash(payload.bytes());
-    gate.accept(now, &hash).then_some(payload)
+    let Some(payload) = read_offer(offered, receive) else {
+        return Ok(None);
+    };
+    let (payload, hash) = if matches!(&payload, Payload::Image { .. }) {
+        futures::executor::block_on(crate::image_work::Executor::shared().run(move || {
+            let hash = crate::domain::content_hash(payload.bytes());
+            Ok::<_, std::convert::Infallible>((payload, hash))
+        }))?
+    } else {
+        let hash = crate::domain::content_hash(payload.bytes());
+        (payload, hash)
+    };
+    Ok(gate.accept(now, &hash).then_some(payload))
 }
 
 fn pick_mime(offered: &[String]) -> Option<&str> {

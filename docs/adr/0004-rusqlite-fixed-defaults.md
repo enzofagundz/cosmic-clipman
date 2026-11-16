@@ -48,13 +48,16 @@ sensitive timeout.
   image paths are used.
 - Keep 500 unpinned items shared between text and images. Pinned items remain
   exempt by count. Images have fixed limits of 10 MiB per file, 40 million
-  decoded pixels and 250 MiB of retained original bytes including pinned images.
+  cumulative decoded pixels and 250 MiB of retained original bytes including
+  pinned images. Animation work counts the logical canvas for every frame,
+  not just the first frame or the compressed frame rectangle.
   Validate MIME/content, dimensions and budget before decoding pixels or writing
   files; bound decoder allocations even for compressed or animated inputs.
   Generate static RGBA thumbnails on demand, at most 256 pixels per edge,
   without enlarging small images or persisting thumbnail files. This is a
   processing bound, not a newly defined thumbnail byte budget.
 - Use the existing image decoder with only the four supported codecs enabled.
+  PNG is static; APNG is rejected instead of accepting an unchecked animation.
   Match the offered MIME against the encoded format, require a complete JPEG
   end marker and validate GIF/WebP container framing and all animation frame
   bounds before pixel decoding. Reuse the already-transitive GIF parser in
@@ -62,11 +65,39 @@ sensitive timeout.
   memory. Check WebP RIFF lengths, canvas/frame rectangles and embedded VP8/VP8L
   dimensions, including later frames, before the native decoder can allocate
   their pixel buffers.
-- Decode pixels only for the first frame of GIF/WebP, never collect/decode an
-  animation for thumbnails. Subsequent frames receive structural/header checks,
-  not full compressed-pixel verification. Retain animation bytes verbatim for
-  the destination application; do not re-encode, flatten or play them in the
-  popup. Existing byte, pixel, quota and privacy limits apply to all formats.
+- Decode and validate every compressed GIF/WebP frame after bounded metadata
+  preflight. Check cumulative canvas pixels before requesting each decoded
+  frame, discard each frame buffer, and retain only the first static thumbnail.
+  GIF validation also requires a valid LZW end code, no excess pixel data and
+  valid palette indexes. Retain animation bytes verbatim for the destination;
+  do not re-encode, flatten or play them in the popup.
+- Image inspection checks bounded MIME/bytes and computes the content hash;
+  the store preflights current byte availability before expensive validation.
+  Only successful full validation constructs an immutable `ValidatedImage`
+  proof with private fields. The synchronous insert wrapper uses that same
+  validator and rejects sensitive captures first. Prepared insertion consumes
+  the proof without decoding or hashing again, but rechecks current dedup,
+  pins, quota and retention before the transaction. Existing image duplicates
+  are atomically rewritten from the validated original instead of reading and
+  hashing a possibly missing/changed file on the UI thread.
+- Application image work uses one shared executor: one active job, a queue of
+  two jobs, and one admitted capture across inspection, validation and commit.
+  The watcher uses a bounded channel and backpressures its producer, including
+  image repeat hashing through that executor. It does not drop offers on queue
+  saturation. IPC remains serviced while capture admission waits.
+- Thumbnail jobs receive owned metadata descriptors with store-derived private
+  paths. Reading regular files, bounded hashing, decoding and image restoration
+  run on the image executor, without sharing SQLite with worker threads.
+  At most three thumbnail descriptors remain pending globally in the UI,
+  including results awaiting delivery. Both successful and failed results must
+  still match the current item ID and content hash before touching the cache.
+  Superseded/deleted results cannot repopulate it. Image copy requests that
+  cannot be admitted report a busy error rather than accumulating futures or
+  encoded buffers.
+- Keep SQLite updates, file staging, fsync and cleanup synchronous on the store
+  owner as an explicit tradeoff; this is not a promise of zero UI-thread I/O.
+  No layout, spacing, affordances, focus grace or key injection changes are
+  part of this scheduling correction.
 - Evict oldest unpinned images by access time (then ID) when space is needed;
   reject the new image if pins prevent space. Fully validate/decode and stage
   the new private file before committing metadata, quota eviction and retention

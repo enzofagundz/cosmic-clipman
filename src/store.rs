@@ -75,6 +75,54 @@ pub struct Store {
     _lock: Option<fs::File>,
 }
 
+#[derive(Debug, Clone)]
+pub struct ImageDescriptor {
+    id: i64,
+    hash: String,
+    mime: String,
+    path: PathBuf,
+}
+
+impl ImageDescriptor {
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+    pub fn hash(&self) -> &str {
+        &self.hash
+    }
+    pub fn is_current(&self, items: &[Item]) -> bool {
+        items.iter().any(|item| {
+            item.id == self.id
+                && item
+                    .image
+                    .as_ref()
+                    .is_some_and(|image| image.hash == self.hash)
+        })
+    }
+    pub fn load(&self) -> Result<Payload> {
+        if !fs::symlink_metadata(&self.path)?.file_type().is_file() {
+            return Err(StoreError::InvalidImage("image file unavailable"));
+        }
+        let mut bytes = Vec::new();
+        fs::File::open(&self.path)?
+            .take(MAX_PAYLOAD_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > MAX_PAYLOAD_BYTES || crate::domain::content_hash(&bytes) != self.hash {
+            return Err(StoreError::InvalidImage("image file changed"));
+        }
+        Ok(Payload::Image {
+            mime: self.mime.clone(),
+            bytes,
+        })
+    }
+    pub fn thumbnail(&self) -> Result<crate::images::Thumbnail> {
+        let Payload::Image { mime, bytes } = self.load()? else {
+            unreachable!();
+        };
+        Ok(crate::images::validate(bytes, mime)?.thumbnail().clone())
+    }
+}
+
 impl Store {
     /// Open (creating if needed) the database inside `dir`, tightening the
     /// directory and file permissions.
@@ -230,31 +278,68 @@ impl Store {
         if sensitive {
             return Ok(Insert::Skipped);
         }
-        let (width, height) = crate::images::dimensions(bytes, mime)?;
+        let input = crate::images::inspect(bytes.to_vec(), mime.to_owned())?;
+        self.preflight_image(input.hash(), input.byte_len())?;
+        let validated = input.validate()?;
+        self.insert_validated_image(&validated, now)
+    }
+
+    pub fn preflight_image(&self, hash: &str, byte_len: u64) -> Result<()> {
+        if byte_len > MAX_PAYLOAD_BYTES as u64 {
+            return Err(StoreError::InvalidImage("oversized image"));
+        }
+        if self.dir.is_none() {
+            return Err(StoreError::NoDataDir);
+        }
+        let existing: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM entries WHERE content_hash = ?1 AND content_type = 'image')",
+            params![hash], |row| row.get(0),
+        )?;
+        if !existing {
+            self.budget_victims(byte_len)?;
+        }
+        Ok(())
+    }
+
+    pub fn insert_validated_image(
+        &mut self,
+        validated: &crate::images::ValidatedImage,
+        now: f64,
+    ) -> Result<Insert> {
+        let (width, height) = validated.dimensions();
+        let bytes = validated.bytes();
+        let mime = validated.mime();
+        let hash = validated.hash();
         self.flush_pending_files()?;
-        let hash = crate::domain::content_hash(bytes);
-        let existing: Option<i64> = self
+        let existing: Option<(i64, bool)> = self
             .conn
             .query_row(
-                "SELECT id FROM entries WHERE content_hash = ?1 AND content_type = 'image'",
+                "SELECT id, sensitive FROM entries WHERE content_hash = ?1 AND content_type = 'image'",
                 params![hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = existing {
-            self.restore(id)?;
-            self.touch(id, now)?;
-            return Ok(Insert::Bumped(id));
+        if existing.is_some_and(|(_, sensitive)| sensitive) {
+            return Ok(Insert::Skipped);
         }
-        let victims = self.budget_victims(bytes.len() as u64)?;
-        crate::images::thumbnail(bytes, mime)?;
+        let victims = if existing.is_none() {
+            self.budget_victims(bytes.len() as u64)?
+        } else {
+            Vec::new()
+        };
         let dir = self.dir.as_ref().ok_or(StoreError::NoDataDir)?;
         let mut file = tempfile::Builder::new()
             .prefix(".image-")
             .tempfile_in(dir)?;
         file.write_all(bytes)?;
         file.as_file().sync_all()?;
-        let path = dir.join(&hash);
+        let path = dir.join(hash);
+        if let Some((id, _)) = existing {
+            file.persist(&path)
+                .map_err(|err| StoreError::Io(err.error))?;
+            self.touch(id, now)?;
+            return Ok(Insert::Bumped(id));
+        }
         file.persist_noclobber(&path)
             .map_err(|err| StoreError::Io(err.error))?;
         let result = (|| -> Result<i64> {
@@ -319,28 +404,29 @@ impl Store {
         let Some(image) = item.image else {
             return Ok(Payload::Text(item.text));
         };
+        self.descriptor(id, image)?.load()
+    }
+
+    fn descriptor(&self, id: i64, image: ImageInfo) -> Result<ImageDescriptor> {
         let path = image_path(self.dir.as_deref(), &image.hash)?;
-        if !fs::symlink_metadata(&path)?.file_type().is_file() {
-            return Err(StoreError::InvalidImage("image file unavailable"));
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)?
-            .take(MAX_PAYLOAD_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_PAYLOAD_BYTES || crate::domain::content_hash(&bytes) != image.hash {
-            return Err(StoreError::InvalidImage("image file changed"));
-        }
-        Ok(Payload::Image {
+        Ok(ImageDescriptor {
+            id,
+            hash: image.hash,
             mime: image.mime,
-            bytes,
+            path,
         })
     }
 
+    pub fn image_descriptor(&self, id: i64) -> Result<ImageDescriptor> {
+        let image = self
+            .get(id)?
+            .and_then(|item| item.image)
+            .ok_or(StoreError::InvalidImage("image history item unavailable"))?;
+        self.descriptor(id, image)
+    }
+
     pub fn thumbnail(&self, id: i64) -> Result<crate::images::Thumbnail> {
-        match self.restore(id)? {
-            Payload::Image { mime, bytes } => crate::images::thumbnail(&bytes, &mime),
-            Payload::Text(_) => Err(StoreError::InvalidImage("not an image")),
-        }
+        self.image_descriptor(id)?.thumbnail()
     }
 
     pub fn list(&self, limit: i64) -> Result<Vec<Item>> {

@@ -378,24 +378,24 @@ fn all_codecs_keep_exact_pixel_boundaries_before_pixel_decode() {
     jpeg[sof + 5..sof + 7].copy_from_slice(&5000u16.to_be_bytes());
     jpeg[sof + 7..sof + 9].copy_from_slice(&8000u16.to_be_bytes());
     let mut gif = animated_gif();
-    gif[6..8].copy_from_slice(&8000u16.to_le_bytes());
+    gif[6..8].copy_from_slice(&4000u16.to_le_bytes());
     gif[8..10].copy_from_slice(&5000u16.to_le_bytes());
     let mut webp = animated_webp();
-    webp[24..27].copy_from_slice(&7999u32.to_le_bytes()[..3]);
+    webp[24..27].copy_from_slice(&3999u32.to_le_bytes()[..3]);
     webp[27..30].copy_from_slice(&4999u32.to_le_bytes()[..3]);
-    for (mime, bytes) in [
-        ("image/jpeg", &jpeg),
-        ("image/gif", &gif),
-        ("image/webp", &webp),
+    for (mime, bytes, expected) in [
+        ("image/jpeg", &jpeg, (8000, 5000)),
+        ("image/gif", &gif, (4000, 5000)),
+        ("image/webp", &webp, (4000, 5000)),
     ] {
         assert_eq!(
             cosmic_clipman::images::dimensions(bytes, mime).unwrap(),
-            (8000, 5000)
+            expected
         );
     }
     jpeg[sof + 7..sof + 9].copy_from_slice(&8001u16.to_be_bytes());
-    gif[6..8].copy_from_slice(&8001u16.to_le_bytes());
-    webp[24..27].copy_from_slice(&8000u32.to_le_bytes()[..3]);
+    gif[6..8].copy_from_slice(&4001u16.to_le_bytes());
+    webp[24..27].copy_from_slice(&4000u32.to_le_bytes()[..3]);
     for (mime, bytes) in [
         ("image/jpeg", &jpeg),
         ("image/gif", &gif),
@@ -584,4 +584,161 @@ fn additional_formats_keep_database_and_read_failure_guards() {
         assert!(store.restore(2).is_err());
         assert_eq!(store.get(2).unwrap().unwrap(), item);
     }
+}
+
+#[test]
+fn corrupt_compressed_second_frames_never_reach_history_or_files() {
+    let mut gif = animated_gif();
+    let frame = gif
+        .windows(9)
+        .rposition(|part| part == [0x2c, 0, 0, 0, 0, 2, 0, 1, 0])
+        .unwrap();
+    let palette = if gif[frame + 9] & 0x80 != 0 {
+        3 * (1usize << ((gif[frame + 9] & 7) + 1))
+    } else {
+        0
+    };
+    let block = frame + 11 + palette;
+    let size = gif[block] as usize;
+    gif[block + 1..block + 1 + size].fill(0xff);
+    let mut webp = animated_webp();
+    let chunk = webp.windows(4).rposition(|part| part == b"VP8L").unwrap();
+    let size = u32::from_le_bytes(webp[chunk + 4..chunk + 8].try_into().unwrap()) as usize;
+    webp[chunk + 13..chunk + 8 + size].fill(0xff);
+    for (mime, bytes) in [("image/gif", gif), ("image/webp", webp)] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in(dir.path()).unwrap();
+        assert!(
+            store.insert_image(mime, &bytes, false, 1.0).is_err(),
+            "{mime}"
+        );
+        assert_eq!(store.count().unwrap(), 0);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("images"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn validated_images_recheck_budget_after_pins_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = Store::open_in(dir.path()).unwrap();
+    for tag in 0..25 {
+        let mut bytes = encoded(ImageFormat::Png);
+        bytes.resize(10 * 1024 * 1024, tag);
+        store
+            .insert_image("image/png", &bytes, false, tag as f64)
+            .unwrap();
+    }
+    let input =
+        cosmic_clipman::images::inspect(encoded(ImageFormat::Jpeg), "image/jpeg".into()).unwrap();
+    store
+        .preflight_image(input.hash(), input.byte_len())
+        .unwrap();
+    let validated = input.validate().unwrap();
+    for id in 1..=25 {
+        store.set_pin(id, true).unwrap();
+    }
+    assert!(store.insert_validated_image(&validated, 30.0).is_err());
+    assert_eq!(store.count().unwrap(), 25);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("images"))
+            .unwrap()
+            .count(),
+        25
+    );
+}
+
+#[test]
+fn animations_validate_exactly_forty_million_cumulative_pixels_and_reject_more() {
+    let mut gif = animated_gif();
+    gif[6..8].copy_from_slice(&4000u16.to_le_bytes());
+    gif[8..10].copy_from_slice(&5000u16.to_le_bytes());
+    let mut webp = animated_webp();
+    webp[24..27].copy_from_slice(&3999u32.to_le_bytes()[..3]);
+    webp[27..30].copy_from_slice(&4999u32.to_le_bytes()[..3]);
+    for (mime, mut bytes) in [("image/gif", gif), ("image/webp", webp)] {
+        let validated = cosmic_clipman::images::validate(bytes.clone(), mime.into()).unwrap();
+        assert_eq!(validated.dimensions(), (4000, 5000));
+        assert_eq!(validated.bytes(), bytes);
+        assert!(validated.thumbnail().width <= 256 && validated.thumbnail().height <= 256);
+        drop(validated);
+        if mime == "image/gif" {
+            bytes[6..8].copy_from_slice(&4001u16.to_le_bytes());
+        } else {
+            bytes[24..27].copy_from_slice(&4000u32.to_le_bytes()[..3]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in(dir.path()).unwrap();
+        assert!(store.insert_image(mime, &bytes, false, 1.0).is_err());
+        assert_eq!(store.count().unwrap(), 0);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("images"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
+}
+
+#[test]
+fn later_gif_frames_require_a_valid_lzw_end_code() {
+    let mut bytes = animated_gif();
+    let frame = bytes
+        .windows(9)
+        .rposition(|part| part == [0x2c, 0, 0, 0, 0, 2, 0, 1, 0])
+        .unwrap();
+    let palette = if bytes[frame + 9] & 0x80 != 0 {
+        3 * (1usize << ((bytes[frame + 9] & 7) + 1))
+    } else {
+        0
+    };
+    let block = frame + 11 + palette;
+    let size = bytes[block] as usize;
+    bytes[block + size] = 0;
+    assert!(cosmic_clipman::images::validate(bytes, "image/gif".into()).is_err());
+}
+
+#[test]
+fn strict_gif_validation_keeps_the_first_frame_canvas_offsets() {
+    let mut bytes = animated_gif();
+    let positions: Vec<usize> = bytes
+        .windows(9)
+        .enumerate()
+        .filter_map(|(offset, part)| (part == [0x2c, 0, 0, 0, 0, 2, 0, 1, 0]).then_some(offset))
+        .collect();
+    bytes[6..8].copy_from_slice(&3u16.to_le_bytes());
+    for offset in positions {
+        bytes[offset + 1..offset + 3].copy_from_slice(&1u16.to_le_bytes());
+    }
+    let validated = cosmic_clipman::images::validate(bytes, "image/gif".into()).unwrap();
+    assert_eq!(
+        (validated.thumbnail().width, validated.thumbnail().height),
+        (3, 1)
+    );
+    assert_eq!(
+        validated.thumbnail().rgba,
+        [0, 0, 0, 0, 255, 0, 0, 255, 255, 0, 0, 255]
+    );
+}
+
+#[test]
+fn png_animation_metadata_cannot_bypass_complete_animation_validation() {
+    let mut bytes = encoded(ImageFormat::Png);
+    let mut control = 8u32.to_be_bytes().to_vec();
+    control.extend_from_slice(b"acTL");
+    control.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0]);
+    let mut crc = !0u32;
+    for byte in &control[4..] {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb88320 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    control.extend_from_slice(&(!crc).to_be_bytes());
+    bytes.splice(33..33, control);
+    assert!(cosmic_clipman::images::validate(bytes, "image/png".into()).is_err());
 }
