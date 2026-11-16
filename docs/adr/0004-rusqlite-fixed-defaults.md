@@ -29,11 +29,27 @@ sensitive timeout.
   scan limit 64 KiB, maximum payload 10 MiB (the original's own limit).
 - Data directory `~/.local/share/cosmic-clipman/` created `0700`, database file
   and sidecars `0600`.
+- Reject new sensitive captures before persistence, combining the existing
+  heuristic with source signaling. Presence of the offered MIME
+  `x-kde-passwordManagerHint` rejects the entire offer without reading it.
+  Sensitive text in a mixed text/image offer also rejects the entire offer.
+  Do not change or clear the original clipboard or persist temporary payloads.
+- Enforce the heuristic and caller-provided sensitive flag at the store insert
+  boundary for every caller, before deduplication. A duplicate of a legacy
+  sensitive row does not refresh timestamps, change its flag or postpone purge.
+- Do not migrate, reclassify or additionally delete legacy sensitive rows.
+  Preserve masks, existing pins and the current 30-second purge of unpinned
+  rows. Block new sensitive pins and content search, including in-memory
+  filtering; keep Paste, Copy-only, deletion and unpinning available.
 
 ## Consequences
 
 - Deduplication, pruning and the timed purge are pure store operations and are
   unit-tested against a temporary directory, no compositor involved.
+- The 64 KiB heuristic scan remains unchanged and may have false negatives.
+  Source markers are not universally supplied; this is neither universal
+  secret protection nor forensic erasure. No OCR, image classifier, vault,
+  network calls or clipboard-content logging are introduced.
 - A future settings surface reads the same constants through one accessor; the
   schema already tolerates a `settings` table if it is needed later.
 - Behaviour differences from the original (no configurable limit, no

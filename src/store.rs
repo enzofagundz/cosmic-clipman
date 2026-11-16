@@ -57,6 +57,7 @@ pub type Result<T> = std::result::Result<T, StoreError>;
 /// What an insert did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Insert {
+    Skipped,
     /// A new row.
     New(i64),
     /// The same content was already stored; its `accessed_at` moved.
@@ -132,16 +133,22 @@ impl Store {
     }
 
     pub fn insert_text(&mut self, text: &str, sensitive: bool, now: f64) -> Result<Insert> {
+        if sensitive || crate::sensitive::is_sensitive(text) {
+            return Ok(Insert::Skipped);
+        }
         let hash = hex(Sha256::digest(text.as_bytes()));
-        let existing: Option<i64> = self
+        let existing: Option<(i64, bool)> = self
             .conn
             .query_row(
-                "SELECT id FROM entries WHERE content_hash = ?1",
+                "SELECT id, sensitive FROM entries WHERE content_hash = ?1",
                 params![hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        if let Some(id) = existing {
+        if let Some((id, was_sensitive)) = existing {
+            if was_sensitive {
+                return Ok(Insert::Skipped);
+            }
             self.conn.execute(
                 "UPDATE entries SET accessed_at = ?1 WHERE id = ?2",
                 params![now, id],
@@ -179,7 +186,7 @@ impl Store {
         let mut stmt = self.conn.prepare(
             "SELECT id, content_text, pinned, sensitive, created_at, accessed_at
              FROM entries
-             WHERE content_type = 'text' AND content_text LIKE ?1 ESCAPE '\\'
+             WHERE content_type = 'text' AND sensitive = 0 AND content_text LIKE ?1 ESCAPE '\\'
              ORDER BY pinned DESC, accessed_at DESC
              LIMIT ?2",
         )?;
@@ -202,7 +209,7 @@ impl Store {
 
     pub fn set_pin(&mut self, id: i64, pinned: bool) -> Result<()> {
         self.conn.execute(
-            "UPDATE entries SET pinned = ?1 WHERE id = ?2",
+            "UPDATE entries SET pinned = ?1 WHERE id = ?2 AND (?1 = 0 OR sensitive = 0)",
             params![i64::from(pinned), id],
         )?;
         Ok(())
@@ -358,9 +365,13 @@ mod tests {
     #[test]
     fn sensitive_purge_respects_the_timeout_and_pins() {
         let (_dir, mut store) = temp_store();
-        store.insert_text("secret", true, 0.0).unwrap();
-        store.insert_text("pinned secret", true, 0.0).unwrap();
+        store.insert_text("secret", false, 0.0).unwrap();
+        store.insert_text("pinned secret", false, 0.0).unwrap();
         store.set_pin(2, true).unwrap();
+        store
+            .conn
+            .execute("UPDATE entries SET sensitive = 1", [])
+            .unwrap();
         assert_eq!(store.purge_expired_sensitive(10.0, 30).unwrap(), 0);
         assert_eq!(store.purge_expired_sensitive(40.0, 30).unwrap(), 1);
         let items = store.list(10).unwrap();

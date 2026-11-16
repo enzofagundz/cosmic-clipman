@@ -22,7 +22,6 @@ use crate::fl;
 use crate::inject;
 use crate::notify;
 use crate::paste::{self, Decision};
-use crate::sensitive;
 use crate::store::Store;
 use crate::watcher::{self, ClipEvent, Shared};
 
@@ -532,9 +531,8 @@ impl cosmic::Application for App {
                 if self.shared.incognito() {
                     return Task::none();
                 }
-                let sensitive = sensitive::is_sensitive(&text);
                 if let Some(store) = &mut self.store
-                    && let Err(err) = store.insert_text(&text, sensitive, Self::now())
+                    && let Err(err) = store.insert_text(&text, false, Self::now())
                 {
                     self.status = Some(err.to_string());
                 }

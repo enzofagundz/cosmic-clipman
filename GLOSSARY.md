@@ -57,9 +57,15 @@ term means here, not what it means in general.
   on the clipboard. It is skipped by the watcher so pasting an item does not
   re-enter the history.
 
-- **Sensitive clip** — a clip item whose text matches a known secret shape. It
-  is masked in the popup and deleted after the sensitive timeout (30 s),
-  unless pinned. See `docs/adr/0004-rusqlite-fixed-defaults.md`.
+- **Sensitive clip** — clipboard content identified by the existing secret
+  heuristic or an explicit secret marker from its source. New sensitive offers
+  are not recorded, including mixed text/image offers, and their original
+  clipboard is left untouched. Detection scans at most 64 KiB and can miss
+  secrets; not every source provides a marker. Legacy sensitive history stays
+  masked and retains its existing 30 s purge unless pinned. It cannot be
+  newly pinned or searched by content, but Paste, Copy-only, delete and unpin
+  remain available. There is no retroactive reclassification or cleanup.
+  See `docs/adr/0004-rusqlite-fixed-defaults.md`.
 
 - **Injected keymap** — the US XKB keymap compiled with libxkbcommon at paste
   time and uploaded to the compositor with the virtual keyboard, because

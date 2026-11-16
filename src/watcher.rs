@@ -142,19 +142,10 @@ fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<()
                 mut offer,
                 ..
             } => {
-                let Some(mime) = pick_mime(&mime_types) else {
+                let Some(text) = read_text_offer(&mime_types, |mime| offer.receive(mime).ok())
+                else {
                     continue;
                 };
-                let Ok(mut pipe) = offer.receive(mime) else {
-                    continue;
-                };
-                let Some(bytes) = read_limited(&mut pipe) else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                if text.is_empty() {
-                    continue;
-                }
                 let now = Instant::now();
                 if shared.incognito() || shared.consume_self_copy(now) {
                     continue;
@@ -166,6 +157,26 @@ fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<()
             }
             ClipboardEvent::Cleared { .. } => continue,
         }
+    }
+}
+
+pub fn read_text_offer<R: std::io::Read>(
+    offered: &[String],
+    mut receive: impl FnMut(&str) -> Option<R>,
+) -> Option<String> {
+    if offered
+        .iter()
+        .any(|mime| mime == "x-kde-passwordManagerHint")
+    {
+        return None;
+    }
+    let mime = pick_mime(offered)?;
+    let bytes = read_limited(&mut receive(mime)?)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.is_empty() || crate::sensitive::is_sensitive(&text) {
+        None
+    } else {
+        Some(text)
     }
 }
 

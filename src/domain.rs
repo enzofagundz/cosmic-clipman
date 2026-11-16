@@ -37,11 +37,9 @@ impl Item {
         preview(&self.text)
     }
 
-    /// Whether the query matches the clip. Search sees sensitive text as the
-    /// original does; only the display is masked.
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        query.is_empty() || self.text.to_lowercase().contains(&query)
+        query.is_empty() || (!self.sensitive && self.text.to_lowercase().contains(&query))
     }
 
     pub fn age_seconds(&self, now: f64) -> i64 {
