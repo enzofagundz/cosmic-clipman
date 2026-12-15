@@ -12,9 +12,6 @@ pub const QUEUE_CAPACITY: usize = 2;
 /// cannot fill the queue and make a user restoration fail as busy.
 pub const RESTORE_QUEUE_RESERVE: usize = 1;
 
-pub fn thumbnail_slot_available(free_slots: usize) -> bool {
-    free_slots > RESTORE_QUEUE_RESERVE
-}
 type Work = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -75,29 +72,43 @@ impl Executor {
             .clone()
     }
 
-    pub fn try_execute<T: Send + 'static>(
-        &self,
-        work: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<oneshot::Receiver<T>, AdmissionError> {
-        let permit = self.sender.try_reserve().map_err(|err| match err {
+    fn admission_error(err: mpsc::error::TrySendError<()>) -> AdmissionError {
+        match err {
             mpsc::error::TrySendError::Full(_) => AdmissionError::Full,
             mpsc::error::TrySendError::Closed(_) => AdmissionError::Closed,
-        })?;
+        }
+    }
+
+    fn send_work<T: Send + 'static>(
+        permit: mpsc::Permit<'_, Work>,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> oneshot::Receiver<T> {
         let (reply, result) = oneshot::channel();
         permit.send(Box::new(move || {
             let _ = reply.send(work());
         }));
-        Ok(result)
+        result
+    }
+
+    pub fn try_execute<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<oneshot::Receiver<T>, AdmissionError> {
+        let permit = self.sender.try_reserve().map_err(Self::admission_error)?;
+        Ok(Self::send_work(permit, work))
     }
 
     pub fn try_execute_thumbnail<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
     ) -> Result<oneshot::Receiver<T>, AdmissionError> {
-        if !thumbnail_slot_available(self.sender.capacity()) {
-            return Err(AdmissionError::Full);
-        }
-        self.try_execute(work)
+        let mut permits = self
+            .sender
+            .try_reserve_many(1 + RESTORE_QUEUE_RESERVE)
+            .map_err(Self::admission_error)?;
+        let permit = permits.next().ok_or(AdmissionError::Full)?;
+        drop(permits);
+        Ok(Self::send_work(permit, work))
     }
 
     pub async fn execute<T: Send + 'static>(
@@ -109,11 +120,7 @@ impl Executor {
             .reserve()
             .await
             .map_err(|_| AdmissionError::Closed)?;
-        let (reply, result) = oneshot::channel();
-        permit.send(Box::new(move || {
-            let _ = reply.send(work());
-        }));
-        Ok(result)
+        Ok(Self::send_work(permit, work))
     }
 
     pub fn stats(&self) -> Stats {
@@ -140,17 +147,5 @@ impl Executor {
 
     pub async fn admit_capture(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
         self.capture.clone().acquire_owned().await
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn thumbnails_cannot_take_the_reserved_restore_slot() {
-        assert!(!thumbnail_slot_available(0));
-        assert!(!thumbnail_slot_available(RESTORE_QUEUE_RESERVE));
-        assert!(thumbnail_slot_available(RESTORE_QUEUE_RESERVE + 1));
     }
 }

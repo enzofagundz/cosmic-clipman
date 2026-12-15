@@ -42,6 +42,36 @@ async fn captures_and_thumbnails_share_one_worker_and_bounded_admission() {
         assert_eq!(result.await.unwrap(), index);
     }
     assert_eq!(restore.await.unwrap(), "restore");
+
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let active = worker
+        .try_execute(move || {
+            entered.send(()).unwrap();
+            wait.recv().unwrap();
+            "active"
+        })
+        .unwrap();
+    started.await.unwrap();
+    // A watcher hash occupies one queue slot; thumbnails need both explicit
+    // free slots atomically, leaving the last slot for restoration.
+    let watcher = worker.execute(|| "watcher").await.unwrap();
+    assert_eq!(
+        worker
+            .try_execute_thumbnail(|| "thumbnail with one slot free")
+            .unwrap_err(),
+        AdmissionError::Full
+    );
+    let reserved = worker.try_execute(|| "reserved restore").unwrap();
+    assert_eq!(
+        worker.try_execute(|| "overflow").unwrap_err(),
+        AdmissionError::Full
+    );
+    release.send(()).unwrap();
+    assert_eq!(active.await.unwrap(), "active");
+    assert_eq!(watcher.await.unwrap(), "watcher");
+    assert_eq!(reserved.await.unwrap(), "reserved restore");
+
     worker.execute(|| ()).await.unwrap().await.unwrap();
     assert_eq!(worker.stats().peak_active, 1);
     assert!(worker.stats().completed > QUEUE_CAPACITY);
