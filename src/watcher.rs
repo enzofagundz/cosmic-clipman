@@ -12,12 +12,12 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use futures::channel::mpsc::UnboundedSender;
+use futures::{SinkExt, channel::mpsc::Sender};
 use wl_clipboard_rs::copy::{MimeType, Options, Source};
 use wl_clipboard_rs::paste::Seat;
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
-use crate::domain::MAX_PAYLOAD_BYTES;
+use crate::domain::{MAX_PAYLOAD_BYTES, Payload};
 
 pub const REPEAT_WINDOW: Duration = Duration::from_millis(100);
 pub const SELF_COPY_TTL: Duration = Duration::from_secs(2);
@@ -29,12 +29,15 @@ const TEXT_MIME_TYPES: [&str; 4] = [
     "STRING",
 ];
 
+const IMAGE_MIME_TYPES: [&str; 4] = ["image/png", "image/webp", "image/jpeg", "image/gif"];
+
 const MAX_RESTARTS: u32 = 5;
 const RESTART_DELAY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipEvent {
     Text(String),
+    Image { mime: String, bytes: Vec<u8> },
     Failed(String),
 }
 
@@ -95,18 +98,19 @@ impl Gate {
 
 /// Start the watcher on a detached thread. Fatal errors are reported once as
 /// [`ClipEvent::Failed`] after the retry budget is spent.
-pub fn spawn(shared: Arc<Shared>, sender: UnboundedSender<ClipEvent>) {
+pub fn spawn(shared: Arc<Shared>, mut sender: Sender<ClipEvent>) {
     thread::Builder::new()
         .name("clipboard-watcher".into())
         .spawn(move || {
             let mut attempts = 0;
             loop {
-                match watch_once(&shared, &sender) {
+                match watch_once(&shared, &mut sender) {
                     Ok(()) => return,
                     Err(err) => {
                         attempts += 1;
                         if attempts > MAX_RESTARTS {
-                            let _ = sender.unbounded_send(ClipEvent::Failed(err));
+                            let _ =
+                                futures::executor::block_on(sender.send(ClipEvent::Failed(err)));
                             return;
                         }
                         thread::sleep(RESTART_DELAY);
@@ -117,7 +121,7 @@ pub fn spawn(shared: Arc<Shared>, sender: UnboundedSender<ClipEvent>) {
         .expect("spawn the clipboard watcher thread");
 }
 
-fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<(), String> {
+fn watch_once(shared: &Shared, sender: &mut Sender<ClipEvent>) -> Result<(), String> {
     let mut watcher = Watcher::new(ClipboardType::Regular, Seat::Unspecified)
         .map_err(|err| format!("clipboard watch failed: {err}"))?;
     let mut gate = Gate::default();
@@ -142,31 +146,125 @@ fn watch_once(shared: &Shared, sender: &UnboundedSender<ClipEvent>) -> Result<()
                 mut offer,
                 ..
             } => {
-                let Some(mime) = pick_mime(&mime_types) else {
-                    continue;
+                let event = match capture_offer_checked(
+                    shared,
+                    &mut gate,
+                    Instant::now(),
+                    &mime_types,
+                    |mime| offer.receive(mime).ok(),
+                ) {
+                    Ok(Some(Payload::Text(text))) => ClipEvent::Text(text),
+                    Ok(Some(Payload::Image { mime, bytes })) => ClipEvent::Image { mime, bytes },
+                    Ok(None) => continue,
+                    Err(err) => ClipEvent::Failed(err),
                 };
-                let Ok(mut pipe) = offer.receive(mime) else {
-                    continue;
-                };
-                let Some(bytes) = read_limited(&mut pipe) else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&bytes).into_owned();
-                if text.is_empty() {
-                    continue;
+                if futures::executor::block_on(sender.send(event)).is_err() {
+                    return Ok(());
                 }
-                let now = Instant::now();
-                if shared.incognito() || shared.consume_self_copy(now) {
-                    continue;
-                }
-                if !gate.accept(now, &text) {
-                    continue;
-                }
-                let _ = sender.unbounded_send(ClipEvent::Text(text));
             }
             ClipboardEvent::Cleared { .. } => continue,
         }
     }
+}
+
+const SECRET_MARKER_MIME: &str = "x-kde-passwordManagerHint";
+
+fn has_secret_marker(offered: &[String]) -> bool {
+    offered.iter().any(|mime| mime == SECRET_MARKER_MIME)
+}
+
+fn read_text_unmarked<R: std::io::Read>(
+    offered: &[String],
+    mut receive: impl FnMut(&str) -> Option<R>,
+) -> Option<String> {
+    let mime = pick_mime(offered)?;
+    let bytes = read_limited(&mut receive(mime)?)?;
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if text.is_empty() || crate::sensitive::is_sensitive(&text) {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+pub fn read_text_offer<R: std::io::Read>(
+    offered: &[String],
+    receive: impl FnMut(&str) -> Option<R>,
+) -> Option<String> {
+    if has_secret_marker(offered) {
+        return None;
+    }
+    read_text_unmarked(offered, receive)
+}
+
+/// Read one offer, preferring images over text. A mixed offer rejects the
+/// whole thing when its text is marked, sensitive, unreadable, or oversized:
+/// any missing or bounded-over text read fails closed before the image is read.
+pub fn read_offer<R: std::io::Read>(
+    offered: &[String],
+    mut receive: impl FnMut(&str) -> Option<R>,
+) -> Option<Payload> {
+    if has_secret_marker(offered) {
+        return None;
+    }
+    if let Some(image_mime) = IMAGE_MIME_TYPES
+        .iter()
+        .copied()
+        .find(|preferred| offered.iter().any(|mime| mime == preferred))
+    {
+        for mime in TEXT_MIME_TYPES {
+            if offered.iter().any(|offered| offered == mime) {
+                let bytes = read_limited(&mut receive(mime)?)?;
+                if crate::sensitive::is_sensitive(&String::from_utf8_lossy(&bytes)) {
+                    return None;
+                }
+            }
+        }
+        let bytes = read_limited(&mut receive(image_mime)?)?;
+        Some(Payload::Image {
+            mime: image_mime.into(),
+            bytes,
+        })
+    } else {
+        read_text_unmarked(offered, receive).map(Payload::Text)
+    }
+}
+
+pub fn capture_offer<R: std::io::Read>(
+    shared: &Shared,
+    gate: &mut Gate,
+    now: Instant,
+    offered: &[String],
+    receive: impl FnMut(&str) -> Option<R>,
+) -> Option<Payload> {
+    capture_offer_checked(shared, gate, now, offered, receive)
+        .ok()
+        .flatten()
+}
+
+fn capture_offer_checked<R: std::io::Read>(
+    shared: &Shared,
+    gate: &mut Gate,
+    now: Instant,
+    offered: &[String],
+    receive: impl FnMut(&str) -> Option<R>,
+) -> Result<Option<Payload>, String> {
+    if shared.incognito() || shared.consume_self_copy(now) {
+        return Ok(None);
+    }
+    let Some(payload) = read_offer(offered, receive) else {
+        return Ok(None);
+    };
+    let (payload, hash) = if matches!(&payload, Payload::Image { .. }) {
+        futures::executor::block_on(crate::image_work::Executor::shared().run(move || {
+            let hash = crate::domain::content_hash(payload.bytes());
+            Ok::<_, std::convert::Infallible>((payload, hash))
+        }))?
+    } else {
+        let hash = crate::domain::content_hash(payload.bytes());
+        (payload, hash)
+    };
+    Ok(gate.accept(now, &hash).then_some(payload))
 }
 
 fn pick_mime(offered: &[String]) -> Option<&str> {
@@ -192,18 +290,25 @@ fn read_limited(pipe: &mut impl std::io::Read) -> Option<Vec<u8>> {
             Err(_) => return None,
         }
     }
-    if data.is_empty() { None } else { Some(data) }
+    Some(data)
 }
 
 /// Put text back on the clipboard. The crate keeps a thread serving the
 /// selection until another client takes it over.
 pub fn set_text(text: &str) -> Result<(), String> {
+    set_payload(&Payload::Text(text.to_owned()))
+}
+
+pub fn set_payload(payload: &Payload) -> Result<(), String> {
     let mut options = Options::new();
     options.foreground(false);
     options
         .copy(
-            Source::Bytes(text.as_bytes().to_vec().into_boxed_slice()),
-            MimeType::Text,
+            Source::Bytes(payload.bytes().to_vec().into_boxed_slice()),
+            match payload {
+                Payload::Text(_) => MimeType::Text,
+                Payload::Image { mime, .. } => MimeType::Specific(mime.clone()),
+            },
         )
         .map_err(|err| format!("could not write the clipboard: {err}"))
 }

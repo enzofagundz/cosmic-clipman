@@ -10,12 +10,20 @@ term means here, not what it means in general.
 - **Applet button** — the icon the panel draws for the applet (`AppModel::view`).
   Clicking it toggles the popup.
 
-- **Clip item** — one row of the history: a text payload with its content hash,
-  pin flag, timestamps and sensitive flag. Named `Item` in the code.
+- **Clip item** — one row of the history: text or an image, with its content
+  hash, pin flag, timestamps and sensitive flag. Image metadata includes MIME,
+  dimensions and byte length; original bytes live in a private hash-named file.
+  Supported images are static PNG, JPEG, WebP and GIF; APNG is rejected.
+  GIF/WebP animations remain in
+  the original bytes; the thumbnail is static and the Paste/Copy-only target
+  decides whether to play them. All animation frames must validate within the
+  cumulative 40-million-pixel work limit; only the first thumbnail is retained.
+  Named `Item` in the code.
 
 - **Content hash** — SHA-256 of the clip payload, stored `UNIQUE`. A second copy
   of the same payload bumps the existing row's `accessed_at` instead of
-  inserting a duplicate.
+  inserting a duplicate. Rejected sensitive captures never refresh legacy
+  sensitive rows.
 
 - **History** — the ordered set of clip items, pinned first, then by
   `accessed_at` descending.
@@ -28,6 +36,7 @@ term means here, not what it means in general.
 
 - **Pinned item** — a clip item the user marked to keep. Pinned items are
   exempt from the retention limit and from the timed purge of sensitive clips.
+  Pinned images still count toward the image byte budget.
 
 - **Popup** — the window the applet opens under its panel button. Search field,
   grouped history list, actions and the incognito toggle live here.
@@ -50,16 +59,23 @@ term means here, not what it means in general.
   install mode writes it. See `docs/adr/0009-shortcut-installed-by-cli.md`.
 
 - **Retention limit** — the maximum number of unpinned items kept; older
-  unpinned items beyond it are pruned on insert. Fixed at 500 in v1. See
+  unpinned items beyond it are pruned on insert. Fixed at 500 shared between
+  text and images. See
   `docs/adr/0004-rusqlite-fixed-defaults.md`.
 
 - **Self-copy** — a clipboard change this applet caused by putting an item back
   on the clipboard. It is skipped by the watcher so pasting an item does not
   re-enter the history.
 
-- **Sensitive clip** — a clip item whose text matches a known secret shape. It
-  is masked in the popup and deleted after the sensitive timeout (30 s),
-  unless pinned. See `docs/adr/0004-rusqlite-fixed-defaults.md`.
+- **Sensitive clip** — clipboard content identified by the existing secret
+  heuristic or an explicit secret marker from its source. New sensitive offers
+  are not recorded, including mixed text/image offers, and their original
+  clipboard is left untouched. Detection scans at most 64 KiB and can miss
+  secrets; not every source provides a marker. Legacy sensitive history stays
+  masked and retains its existing 30 s purge unless pinned. It cannot be
+  newly pinned or searched by content, but Paste, Copy-only, delete and unpin
+  remain available. There is no retroactive reclassification or cleanup.
+  See `docs/adr/0004-rusqlite-fixed-defaults.md`.
 
 - **Injected keymap** — the US XKB keymap compiled with libxkbcommon at paste
   time and uploaded to the compositor with the virtual keyboard, because

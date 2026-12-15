@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -19,11 +20,12 @@ use futures::{SinkExt, StreamExt};
 use crate::dbus::{self, IpcRequest};
 use crate::domain::{self, Item, RETENTION_LIMIT, SENSITIVE_TIMEOUT_SECS};
 use crate::fl;
+use crate::image_work::{AdmissionError, Executor};
 use crate::inject;
 use crate::notify;
 use crate::paste::{self, Decision};
-use crate::sensitive;
-use crate::store::Store;
+use crate::store::{ImageDescriptor, Insert, Store};
+use crate::thumbnails::{Loaded, Thumbnails};
 use crate::watcher::{self, ClipEvent, Shared};
 
 const POPUP_MAX_HEIGHT: f32 = 640.0;
@@ -37,6 +39,9 @@ pub struct App {
     popup: Option<Id>,
     store: Option<Store>,
     items: Vec<Item>,
+    thumbnails: HashMap<i64, cosmic::iced::widget::image::Handle>,
+    thumbnail_state: Thumbnails,
+    image_worker: Executor,
     query: String,
     search_id: widget::Id,
     selected: usize,
@@ -52,7 +57,17 @@ pub struct App {
 pub enum Message {
     TogglePopup,
     PopupClosed(Id),
-    Clip(ClipEvent),
+    Clip(ClipEvent, Option<Arc<tokio::sync::OwnedSemaphorePermit>>),
+    ImageInspected {
+        captured_at: f64,
+        result: Arc<Result<crate::images::ImageInput, String>>,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    },
+    ImageValidated {
+        captured_at: f64,
+        result: Arc<Result<crate::images::ValidatedImage, String>>,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+    },
     Capturing(bool),
     Query(String),
     Key(cosmic::iced::keyboard::Event),
@@ -73,6 +88,7 @@ pub enum Message {
     PasteResult(Result<(), String>),
     PasteFailureNotified,
     Tick,
+    ThumbnailLoaded(ImageDescriptor, Result<crate::images::Thumbnail, String>),
 }
 
 impl App {
@@ -86,7 +102,12 @@ impl App {
     fn reload(&mut self) {
         if let Some(store) = &self.store {
             match store.list(RETENTION_LIMIT) {
-                Ok(items) => self.items = items,
+                Ok(items) => {
+                    self.items = items;
+                    self.thumbnail_state.retain_current(&self.items);
+                    self.thumbnails
+                        .retain(|id, _| self.thumbnail_state.is_ready_id(*id));
+                }
                 Err(err) => self.status = Some(err.to_string()),
             }
         }
@@ -96,6 +117,54 @@ impl App {
         } else if self.selected >= count {
             self.selected = count - 1;
         }
+    }
+
+    fn request_thumbnails(&mut self) -> Task<cosmic::Action<Message>> {
+        let Some(store) = &self.store else {
+            return Task::none();
+        };
+        let ids = self.thumbnail_state.candidates(&self.items);
+        let mut requests = Vec::new();
+        for id in ids {
+            let descriptor = match store.image_descriptor(id) {
+                Ok(descriptor) => descriptor,
+                Err(err) => {
+                    self.status = Some(err.to_string());
+                    continue;
+                }
+            };
+            let source = descriptor.clone();
+            match self
+                .image_worker
+                .try_execute_thumbnail(move || source.thumbnail().map_err(|err| err.to_string()))
+            {
+                Ok(result) => {
+                    self.thumbnail_state.mark_pending(id, descriptor.hash());
+                    requests.push(cosmic::task::future(async move {
+                        let result = result
+                            .await
+                            .unwrap_or_else(|_| Err("image worker stopped".into()));
+                        Message::ThumbnailLoaded(descriptor, result)
+                    }));
+                }
+                Err(AdmissionError::Full) => break,
+                Err(AdmissionError::Closed) => {
+                    self.status = Some("image worker unavailable".into());
+                    break;
+                }
+            }
+        }
+        Task::batch(requests)
+    }
+
+    fn thumbnail_handle(
+        thumbnail: &crate::images::Thumbnail,
+    ) -> cosmic::iced::widget::image::Handle {
+        cosmic::iced::widget::image::Handle::from_rgba(
+            thumbnail.width,
+            thumbnail.height,
+            thumbnail.rgba.clone(),
+        )
     }
 
     /// Items matching the current search, in display order.
@@ -191,15 +260,54 @@ impl App {
     }
 
     fn copy_task(&mut self, id: i64, then_paste: bool) -> Task<cosmic::Action<Message>> {
+        let Some(store) = &self.store else {
+            return Task::none();
+        };
         let Some(item) = self.item(id) else {
             return Task::none();
+        };
+        let image = if item.image.is_some() {
+            match store.image_descriptor(id) {
+                Ok(image) => Some(image),
+                Err(err) => {
+                    self.status = Some(err.to_string());
+                    return Task::none();
+                }
+            }
+        } else {
+            None
+        };
+        let shared = self.shared.clone();
+        let image_write = if let Some(image) = image {
+            let shared = shared.clone();
+            match self.image_worker.try_execute(move || {
+                let payload = image.load().map_err(|err| err.to_string())?;
+                shared.arm_self_copy(Instant::now());
+                watcher::set_payload(&payload)
+            }) {
+                Ok(result) => Some(result),
+                Err(err) => {
+                    if then_paste {
+                        self.cancel_paste();
+                    }
+                    self.status = Some(
+                        match err {
+                            AdmissionError::Full => "image worker busy; try again",
+                            AdmissionError::Closed => "image worker unavailable",
+                        }
+                        .into(),
+                    );
+                    return Task::none();
+                }
+            }
+        } else {
+            None
         };
         if let Some(store) = &mut self.store
             && let Err(err) = store.touch(id, Self::now())
         {
             self.status = Some(err.to_string());
         }
-        self.shared.arm_self_copy(Instant::now());
         self.reload();
 
         let epoch = then_paste.then(|| {
@@ -207,9 +315,18 @@ impl App {
             self.paste.arm()
         });
         let write = cosmic::task::future(async move {
-            let result = tokio::task::spawn_blocking(move || watcher::set_text(&item.text))
+            let result = if let Some(result) = image_write {
+                result
+                    .await
+                    .unwrap_or_else(|_| Err("image job failed".into()))
+            } else {
+                tokio::task::spawn_blocking(move || {
+                    shared.arm_self_copy(Instant::now());
+                    watcher::set_text(&item.text)
+                })
                 .await
-                .unwrap_or_else(|err| Err(format!("clipboard worker failed: {err}")));
+                .unwrap_or_else(|err| Err(format!("clipboard worker failed: {err}")))
+            };
             Message::ClipboardWritten { epoch, result }
         });
 
@@ -254,6 +371,9 @@ impl App {
         let Some(item) = self.item(id) else {
             return;
         };
+        if !item.can_toggle_pin() {
+            return;
+        }
         if let Some(store) = &mut self.store
             && let Err(err) = store.set_pin(id, !item.pinned)
         {
@@ -296,13 +416,10 @@ impl App {
                 self.move_selection(-1);
                 Task::none()
             }
-            Key::Named(Named::Enter) => {
-                let Some(id) = self.selected_id() else {
-                    return Task::none();
-                };
-                let task = self.copy_task(id, true);
-                Task::batch(vec![self.close_popup(), task])
-            }
+            Key::Named(Named::Enter) => match self.selected_id() {
+                Some(id) => self.copy_task(id, true),
+                None => Task::none(),
+            },
             Key::Named(Named::Delete) => {
                 if let Some(id) = self.selected_id() {
                     self.delete(id);
@@ -357,6 +474,9 @@ impl cosmic::Application for App {
             popup: None,
             store,
             items: Vec::new(),
+            thumbnails: HashMap::new(),
+            thumbnail_state: Thumbnails::default(),
+            image_worker: Executor::shared(),
             query: String::new(),
             search_id: widget::Id::new("clipman-search"),
             selected: 0,
@@ -368,7 +488,8 @@ impl cosmic::Application for App {
             confirm_clear: false,
         };
         app.reload();
-        (app, Task::none())
+        let task = app.request_thumbnails();
+        (app, task)
     }
 
     fn on_close_requested(&self, id: Id) -> Option<Message> {
@@ -409,16 +530,34 @@ impl cosmic::Application for App {
                     last_group = Some(group);
                 }
                 for item in rows {
+                    let mut cells: Vec<Element<'_, Message>> = Vec::new();
+                    if item.image.is_some() {
+                        let thumbnail = self
+                            .thumbnails
+                            .get(&item.id)
+                            .map(|handle| {
+                                widget::image(handle.clone())
+                                    .width(Length::Fixed(48.0))
+                                    .height(Length::Fixed(48.0))
+                                    .into()
+                            })
+                            .unwrap_or_else(|| {
+                                widget::container(widget::text::body("▧"))
+                                    .width(Length::Fixed(48.0))
+                                    .height(Length::Fixed(48.0))
+                                    .center_x(Length::Fixed(48.0))
+                                    .center_y(Length::Fixed(48.0))
+                                    .into()
+                            });
+                        cells.push(thumbnail);
+                    }
                     let preview = widget::text::body(item.preview())
                         .width(Length::Fill)
                         .wrapping(Wrapping::None)
                         .ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
-                    let row = widget::row(vec![
-                        preview.into(),
-                        widget::text::caption(Self::row_meta(item)).into(),
-                    ])
-                    .spacing(8)
-                    .align_y(Alignment::Center);
+                    cells.push(preview.into());
+                    cells.push(widget::text::caption(Self::row_meta(item)).into());
+                    let row = widget::row(cells).spacing(8).align_y(Alignment::Center);
                     list = list.add(
                         widget::list::button(row)
                             .on_press(Message::Activate(Some(item.id)))
@@ -466,12 +605,19 @@ impl cosmic::Application for App {
 
         let mut actions: Vec<Element<'_, Message>> = Vec::new();
         if let Some(id) = selected_id {
-            let pinned = self.item(id).is_some_and(|item| item.pinned);
-            actions.push(
-                widget::button::standard(if pinned { fl!("unpin") } else { fl!("pin") })
+            if let Some(item) = self.item(id)
+                && item.can_toggle_pin()
+            {
+                actions.push(
+                    widget::button::standard(if item.pinned {
+                        fl!("unpin")
+                    } else {
+                        fl!("pin")
+                    })
                     .on_press(Message::TogglePin(Some(id)))
                     .into(),
-            );
+                );
+            }
             actions.push(
                 widget::button::standard(fl!("copy"))
                     .on_press(Message::Copy(Some(id)))
@@ -528,19 +674,116 @@ impl cosmic::Application for App {
                     self.status = Some("another applet instance is recording".into());
                 }
             }
-            Message::Clip(ClipEvent::Text(text)) => {
+            Message::Clip(ClipEvent::Text(text), _) => {
                 if self.shared.incognito() {
                     return Task::none();
                 }
-                let sensitive = sensitive::is_sensitive(&text);
                 if let Some(store) = &mut self.store
-                    && let Err(err) = store.insert_text(&text, sensitive, Self::now())
+                    && let Err(err) = store.insert_text(&text, false, Self::now())
                 {
                     self.status = Some(err.to_string());
                 }
                 self.reload();
             }
-            Message::Clip(ClipEvent::Failed(err)) => self.status = Some(err),
+            Message::Clip(ClipEvent::Image { mime, bytes }, permit) => {
+                if self.shared.incognito() {
+                    return Task::none();
+                }
+                let Some(permit) = permit else {
+                    self.status = Some("image capture admission unavailable".into());
+                    return Task::none();
+                };
+                let worker = self.image_worker.clone();
+                let captured_at = Self::now();
+                return cosmic::task::future(async move {
+                    let result = worker
+                        .run(move || crate::images::inspect(bytes, mime))
+                        .await;
+                    Message::ImageInspected {
+                        captured_at,
+                        result: Arc::new(result),
+                        permit,
+                    }
+                });
+            }
+            Message::ImageInspected {
+                captured_at,
+                result,
+                permit,
+            } => {
+                if self.shared.incognito() {
+                    return Task::none();
+                }
+                match result.as_ref() {
+                    Ok(input) => {
+                        let preflight = self
+                            .store
+                            .as_ref()
+                            .ok_or_else(|| "history unavailable".to_string())
+                            .and_then(|store| {
+                                store
+                                    .preflight_image(input.hash(), input.byte_len())
+                                    .map_err(|err| err.to_string())
+                            });
+                        if let Err(err) = preflight {
+                            self.status = Some(err);
+                            return self.request_thumbnails();
+                        }
+                        let input = input.clone();
+                        let worker = self.image_worker.clone();
+                        return cosmic::task::future(async move {
+                            let result = worker.run(move || input.validate()).await;
+                            Message::ImageValidated {
+                                captured_at,
+                                result: Arc::new(result),
+                                permit,
+                            }
+                        });
+                    }
+                    Err(err) => self.status = Some(err.clone()),
+                }
+                return self.request_thumbnails();
+            }
+            Message::ImageValidated {
+                captured_at,
+                result,
+                permit: _permit,
+            } => {
+                if self.shared.incognito() {
+                    return Task::none();
+                }
+                match result.as_ref() {
+                    Ok(validated) => {
+                        let inserted = self
+                            .store
+                            .as_mut()
+                            .ok_or_else(|| "history unavailable".to_string())
+                            .and_then(|store| {
+                                store
+                                    .insert_validated_image(validated, captured_at)
+                                    .map_err(|err| err.to_string())
+                            });
+                        self.reload();
+                        match inserted {
+                            Ok(Insert::New(id) | Insert::Bumped(id)) => {
+                                if self.thumbnail_state.mark_ready(
+                                    &self.items,
+                                    id,
+                                    validated.hash(),
+                                ) {
+                                    self.thumbnails
+                                        .insert(id, Self::thumbnail_handle(validated.thumbnail()));
+                                }
+                            }
+                            Ok(Insert::Skipped) => {}
+                            Err(err) => self.status = Some(err),
+                        }
+                    }
+                    Err(err) => self.status = Some(err.clone()),
+                }
+                return self.request_thumbnails();
+            }
+            Message::Clip(ClipEvent::Failed(err), _) => self.status = Some(err),
             Message::Query(query) => {
                 self.query = query;
                 self.selected = 0;
@@ -607,7 +850,33 @@ impl cosmic::Application for App {
             }
             Message::PasteResult(Ok(())) => self.status = None,
             Message::PasteFailureNotified => {}
-            Message::Tick => self.purge_sensitive(),
+            Message::ThumbnailLoaded(descriptor, result) => {
+                let id = descriptor.id();
+                match self.thumbnail_state.finish(
+                    &self.items,
+                    id,
+                    descriptor.hash(),
+                    result.is_ok(),
+                ) {
+                    Loaded::Accept => {
+                        if let Ok(thumbnail) = result {
+                            self.thumbnails
+                                .insert(id, Self::thumbnail_handle(&thumbnail));
+                        }
+                    }
+                    Loaded::Failed => {
+                        if let Err(err) = result {
+                            self.status = Some(err);
+                        }
+                    }
+                    Loaded::Stale => {}
+                }
+                return self.request_thumbnails();
+            }
+            Message::Tick => {
+                self.purge_sensitive();
+                return self.request_thumbnails();
+            }
         }
         Task::none()
     }
@@ -649,13 +918,31 @@ fn service_stream(
                         }
                         return;
                     }
-                    let (sender, mut events) = futures::channel::mpsc::unbounded();
+                    let (sender, mut events) = futures::channel::mpsc::channel(1);
+                    let image_admission = Executor::shared();
                     watcher::spawn(shared, sender);
                     loop {
                         tokio::select! {
                             event = events.next() => match event {
                                 Some(event) => {
-                                    if output.send(Message::Clip(event)).await.is_err() {
+                                    let permit = if matches!(&event, ClipEvent::Image { .. }) {
+                                        let acquire = image_admission.admit_capture();
+                                        tokio::pin!(acquire);
+                                        let permit = loop {
+                                            tokio::select! {
+                                                permit = &mut acquire => match permit {
+                                                    Ok(permit) => break permit,
+                                                    Err(_) => return,
+                                                },
+                                                request = running.requests.recv() => match request {
+                                                    Some(request) => if output.send(Message::Ipc(request)).await.is_err() { return; },
+                                                    None => return,
+                                                },
+                                            }
+                                        };
+                                        Some(Arc::new(permit))
+                                    } else { None };
+                                    if output.send(Message::Clip(event, permit)).await.is_err() {
                                         return;
                                     }
                                 }
@@ -675,9 +962,10 @@ fn service_stream(
                 Err(err) => {
                     let _ = output.send(Message::Capturing(false)).await;
                     let _ = output
-                        .send(Message::Clip(ClipEvent::Failed(format!(
-                            "session bus unavailable: {err}"
-                        ))))
+                        .send(Message::Clip(
+                            ClipEvent::Failed(format!("session bus unavailable: {err}")),
+                            None,
+                        ))
                         .await;
                 }
             }

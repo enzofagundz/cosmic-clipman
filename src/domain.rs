@@ -3,6 +3,7 @@
 //! Clipboard history types and the rules that do not need a database.
 
 use chrono::{DateTime, Datelike, Local};
+use sha2::{Digest, Sha256};
 
 use crate::fl;
 
@@ -13,6 +14,40 @@ pub const SENSITIVE_TIMEOUT_SECS: i64 = 30;
 /// Same limit as the original, in UTF-8 bytes.
 pub const MAX_PAYLOAD_BYTES: usize = 10 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Payload {
+    Text(String),
+    Image { mime: String, bytes: Vec<u8> },
+}
+
+impl Payload {
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Text(text) => text.as_bytes(),
+            Self::Image { bytes, .. } => bytes,
+        }
+    }
+}
+
+pub fn content_hash(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+pub const MAX_IMAGE_PIXELS: u64 = 40_000_000;
+pub const IMAGE_BUDGET_BYTES: u64 = 250 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageInfo {
+    pub hash: String,
+    pub mime: String,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+}
+
 /// How much of a clip the popup shows before eliding.
 pub const PREVIEW_CHARS: usize = 200;
 
@@ -21,6 +56,7 @@ pub const PREVIEW_CHARS: usize = 200;
 pub struct Item {
     pub id: i64,
     pub text: String,
+    pub image: Option<ImageInfo>,
     pub pinned: bool,
     pub sensitive: bool,
     pub created_at: f64,
@@ -34,19 +70,37 @@ impl Item {
         if self.sensitive {
             return fl!("sensitive");
         }
+        if let Some(image) = &self.image {
+            return format!("{} · {} × {}", image.mime, image.width, image.height);
+        }
         preview(&self.text)
     }
 
-    /// Whether the query matches the clip. Search sees sensitive text as the
-    /// original does; only the display is masked.
     pub fn matches(&self, query: &str) -> bool {
         let query = query.trim().to_lowercase();
-        query.is_empty() || self.text.to_lowercase().contains(&query)
+        query.is_empty()
+            || (self.image.is_none()
+                && !self.sensitive
+                && self.text.to_lowercase().contains(&query))
     }
 
     pub fn age_seconds(&self, now: f64) -> i64 {
         (now - self.created_at) as i64
     }
+
+    /// Legacy sensitive items can only be unpinned, never newly pinned.
+    pub fn can_toggle_pin(&self) -> bool {
+        self.pinned || !self.sensitive
+    }
+}
+
+/// The hash an image row still has in the current history, if any.
+pub fn current_image_hash(items: &[Item], id: i64) -> Option<&str> {
+    items
+        .iter()
+        .find(|item| item.id == id)
+        .and_then(|item| item.image.as_ref())
+        .map(|image| image.hash.as_str())
 }
 
 /// First non-blank line, elided to [`PREVIEW_CHARS`].
@@ -126,6 +180,7 @@ mod tests {
         Item {
             id: seconds_ago,
             text: format!("clip {seconds_ago}"),
+            image: None,
             pinned,
             sensitive,
             created_at: stamp,
@@ -174,5 +229,29 @@ mod tests {
     fn sensitive_preview_is_masked() {
         let clip = item(0, false, true);
         assert_eq!(clip.preview(), fl!("sensitive"));
+    }
+
+    #[test]
+    fn legacy_sensitive_pins_can_only_be_removed() {
+        assert!(item(1, false, false).can_toggle_pin());
+        assert!(item(2, true, false).can_toggle_pin());
+        assert!(item(3, true, true).can_toggle_pin());
+        assert!(!item(4, false, true).can_toggle_pin());
+    }
+
+    #[test]
+    fn current_image_hash_requires_the_live_item_and_hash() {
+        let mut clip = item(1, false, false);
+        assert_eq!(current_image_hash(&[clip.clone()], 1), None);
+        clip.image = Some(ImageInfo {
+            hash: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_len: 1,
+        });
+        let items = [clip];
+        assert_eq!(current_image_hash(&items, 1), Some("a".repeat(64).as_str()));
+        assert_eq!(current_image_hash(&items, 2), None);
     }
 }

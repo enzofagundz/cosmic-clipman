@@ -30,6 +30,21 @@ v1 is the text core:
 Phase 2, in this order: images (`image/*` to files `0600`, hash-named), then
 snippets with variable expansion.
 
+The image phase reuses the same watcher, store and clipboard writer for PNG,
+WebP, JPEG and GIF. One mixed offer produces one item, preferring
+PNG > WebP > JPEG > GIF > text, regardless of offered order. Source secret
+marking or sensitive supported text rejects the whole offer first, before
+receiving the selected image. Preserve original bytes across restarts, expose
+format/dimensions and a bounded static thumbnail, and retain the same history
+actions, Incognito mode and Self-copy handling. Text remains searchable; image
+items are excluded from textual search. Animated GIF/WebP use only a first-frame
+static thumbnail; original animation bytes and MIME are restored for the
+destination to handle. Validation checks all compressed frames, discards their
+buffers, and rejects animation work above 40 million cumulative canvas pixels.
+Inspection, validation and thumbnail work are serialized with bounded admission;
+the popup does not read, hash or decode thumbnail files. Snippets and other
+excluded features are not part of this work.
+
 Deliberately out of scope, and listed with reasons in
 `docs/compatibility.md`: backup/restore UI, update checker, appearance and
 font and opacity settings, filter tabs and link/code badges and character
@@ -39,7 +54,8 @@ counts, terminal-aware paste, i18n beyond the template's English strings.
 
 - Every acceptance criterion in v1 is testable on the development session
   without building UI scaffolding for features not yet wired.
-- The store keeps `content_type` so phase 2 adds images without a migration
-  rewrite; the image path column exists from the start.
+- The store reuses `content_type`; phase 2 adds image metadata through a small
+  versioned migration. File paths are derived from content hashes, not a
+  persisted external path.
 - Nothing is dropped silently: each omission has a row in the compatibility
   document.
