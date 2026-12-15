@@ -33,7 +33,10 @@ sensitive timeout.
   heuristic with source signaling. Presence of the offered MIME
   `x-kde-passwordManagerHint` rejects the entire offer without reading it.
   Sensitive text in a mixed text/image offer also rejects the entire offer.
-  Do not change or clear the original clipboard or persist temporary payloads.
+  A mixed offer whose offered text representation is missing, unreadable,
+  fails mid-read or exceeds the 10 MiB bound rejects the whole offer before the
+  image is read (fail-closed). Do not change or clear the original clipboard or
+  persist temporary payloads.
 - Enforce the heuristic and caller-provided sensitive flag at the store insert
   boundary for every caller, before deduplication. A duplicate of a legacy
   sensitive row does not refresh timestamps, change its flag or postpone purge.
@@ -58,28 +61,33 @@ sensitive timeout.
   processing bound, not a newly defined thumbnail byte budget.
 - Use the existing image decoder with only the four supported codecs enabled.
   PNG is static; APNG is rejected instead of accepting an unchecked animation.
-  Match the offered MIME against the encoded format, require a complete JPEG
-  end marker and validate GIF/WebP container framing and all animation frame
-  bounds before pixel decoding. Reuse the already-transitive GIF parser in
-  skip-decoding mode to inspect frames within the canvas and bounded input
-  memory. Check WebP RIFF lengths, canvas/frame rectangles and embedded VP8/VP8L
-  dimensions, including later frames, before the native decoder can allocate
-  their pixel buffers.
+  Match the offered MIME against the encoded format. JPEG must end with its EOI
+  marker (`FF D9`) and GIF with its trailer byte (`3B`) at the final byte;
+  truncated data or trailing bytes after the terminator are rejected. Validate
+  GIF/WebP container framing and all animation frame bounds before pixel
+  decoding. Reuse the already-transitive GIF parser in skip-decoding mode to
+  inspect frames within the canvas and bounded input memory. Check WebP RIFF
+  lengths, canvas/frame rectangles and embedded VP8/VP8L dimensions, including
+  later frames, before the native decoder can allocate their pixel buffers.
+  The WebP container animation flag and preflighted frame count must agree with
+  the decoder.
 - Decode and validate every compressed GIF/WebP frame after bounded metadata
   preflight. Check cumulative canvas pixels before requesting each decoded
-  frame, discard each frame buffer, and retain only the first static thumbnail.
-  GIF validation also requires a valid LZW end code, no excess pixel data and
-  valid palette indexes. Retain animation bytes verbatim for the destination;
-  do not re-encode, flatten or play them in the popup.
+  frame, decode exactly the preflighted frame count so no frame beyond the
+  limit is requested, discard each frame buffer, and retain only the first
+  static thumbnail. GIF validation also requires a valid LZW end code, no
+  excess pixel data and valid palette indexes. Retain animation bytes verbatim
+  for the destination; do not re-encode, flatten or play them in the popup.
 - Image inspection checks bounded MIME/bytes and computes the content hash;
   the store preflights current byte availability before expensive validation.
   Only successful full validation constructs an immutable `ValidatedImage`
   proof with private fields. The synchronous insert wrapper uses that same
-  validator and rejects sensitive captures first. Prepared insertion consumes
-  the proof without decoding or hashing again, but rechecks current dedup,
-  pins, quota and retention before the transaction. Existing image duplicates
-  are atomically rewritten from the validated original instead of reading and
-  hashing a possibly missing/changed file on the UI thread.
+  validator and rejects sensitive captures first. Prepared insertion borrows
+  that proof as a reusable proof without decoding or hashing again, but
+  rechecks current dedup, pins, quota and retention before the transaction.
+  Existing image duplicates are atomically rewritten from the validated
+  original instead of reading and hashing a possibly missing/changed file on
+  the UI thread.
 - Application image work uses one shared executor: one active job, a queue of
   two jobs, and one admitted capture across inspection, validation and commit.
   The watcher uses a bounded channel and backpressures its producer, including
@@ -88,12 +96,16 @@ sensitive timeout.
 - Thumbnail jobs receive owned metadata descriptors with store-derived private
   paths. Reading regular files, bounded hashing, decoding and image restoration
   run on the image executor, without sharing SQLite with worker threads.
-  At most three thumbnail descriptors remain pending globally in the UI,
-  including results awaiting delivery. Both successful and failed results must
-  still match the current item ID and content hash before touching the cache.
-  Superseded/deleted results cannot repopulate it. Image copy requests that
-  cannot be admitted report a busy error rather than accumulating futures or
-  encoded buffers.
+  Thumbnail capture and admission decisions live in a pure tracker outside
+  iced. It requests only current image rows and retains cached, pending and
+  failed entries only while they match the current item ID and content hash;
+  superseded or deleted rows cannot repopulate the cache. There is no separate
+  numeric thumbnail quota: pending work is bounded by the executor queue.
+  Thumbnails may use queue slots but leave one queue slot reserved for image
+  restoration/copy, so thumbnails cannot make a restoration fail as busy.
+  Restoration admission is immediate, never an unbounded wait; if non-thumbnail
+  work occupies both slots it still reports a busy error rather than
+  accumulating futures or encoded buffers.
 - Keep SQLite updates, file staging, fsync and cleanup synchronous on the store
   owner as an explicit tradeoff; this is not a promise of zero UI-thread I/O.
   No layout, spacing, affordances, focus grace or key injection changes are
