@@ -167,16 +167,16 @@ fn watch_once(shared: &Shared, sender: &mut Sender<ClipEvent>) -> Result<(), Str
     }
 }
 
-pub fn read_text_offer<R: std::io::Read>(
+const SECRET_MARKER_MIME: &str = "x-kde-passwordManagerHint";
+
+fn has_secret_marker(offered: &[String]) -> bool {
+    offered.iter().any(|mime| mime == SECRET_MARKER_MIME)
+}
+
+fn read_text_unmarked<R: std::io::Read>(
     offered: &[String],
     mut receive: impl FnMut(&str) -> Option<R>,
 ) -> Option<String> {
-    if offered
-        .iter()
-        .any(|mime| mime == "x-kde-passwordManagerHint")
-    {
-        return None;
-    }
     let mime = pick_mime(offered)?;
     let bytes = read_limited(&mut receive(mime)?)?;
     let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -187,14 +187,24 @@ pub fn read_text_offer<R: std::io::Read>(
     }
 }
 
+pub fn read_text_offer<R: std::io::Read>(
+    offered: &[String],
+    receive: impl FnMut(&str) -> Option<R>,
+) -> Option<String> {
+    if has_secret_marker(offered) {
+        return None;
+    }
+    read_text_unmarked(offered, receive)
+}
+
+/// Read one offer, preferring images over text. A mixed offer rejects the
+/// whole thing when its text is marked, sensitive, unreadable, or oversized:
+/// any missing or bounded-over text read fails closed before the image is read.
 pub fn read_offer<R: std::io::Read>(
     offered: &[String],
     mut receive: impl FnMut(&str) -> Option<R>,
 ) -> Option<Payload> {
-    if offered
-        .iter()
-        .any(|mime| mime == "x-kde-passwordManagerHint")
-    {
+    if has_secret_marker(offered) {
         return None;
     }
     if let Some(image_mime) = IMAGE_MIME_TYPES
@@ -216,7 +226,7 @@ pub fn read_offer<R: std::io::Read>(
             bytes,
         })
     } else {
-        read_text_offer(offered, receive).map(Payload::Text)
+        read_text_unmarked(offered, receive).map(Payload::Text)
     }
 }
 

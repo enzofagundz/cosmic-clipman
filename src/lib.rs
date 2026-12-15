@@ -12,6 +12,7 @@ pub mod paste;
 pub mod sensitive;
 pub mod shortcut;
 pub mod store;
+pub mod thumbnails;
 pub mod watcher;
 
 pub use app::App;

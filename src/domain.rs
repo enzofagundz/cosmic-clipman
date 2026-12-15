@@ -87,6 +87,20 @@ impl Item {
     pub fn age_seconds(&self, now: f64) -> i64 {
         (now - self.created_at) as i64
     }
+
+    /// Legacy sensitive items can only be unpinned, never newly pinned.
+    pub fn can_toggle_pin(&self) -> bool {
+        self.pinned || !self.sensitive
+    }
+}
+
+/// The hash an image row still has in the current history, if any.
+pub fn current_image_hash<'a>(items: &'a [Item], id: i64) -> Option<&'a str> {
+    items
+        .iter()
+        .find(|item| item.id == id)
+        .and_then(|item| item.image.as_ref())
+        .map(|image| image.hash.as_str())
 }
 
 /// First non-blank line, elided to [`PREVIEW_CHARS`].
@@ -215,5 +229,29 @@ mod tests {
     fn sensitive_preview_is_masked() {
         let clip = item(0, false, true);
         assert_eq!(clip.preview(), fl!("sensitive"));
+    }
+
+    #[test]
+    fn legacy_sensitive_pins_can_only_be_removed() {
+        assert!(item(1, false, false).can_toggle_pin());
+        assert!(item(2, true, false).can_toggle_pin());
+        assert!(item(3, true, true).can_toggle_pin());
+        assert!(!item(4, false, true).can_toggle_pin());
+    }
+
+    #[test]
+    fn current_image_hash_requires_the_live_item_and_hash() {
+        let mut clip = item(1, false, false);
+        assert_eq!(current_image_hash(&[clip.clone()], 1), None);
+        clip.image = Some(ImageInfo {
+            hash: "a".repeat(64),
+            mime: "image/png".into(),
+            width: 1,
+            height: 1,
+            byte_len: 1,
+        });
+        let items = [clip];
+        assert_eq!(current_image_hash(&items, 1), Some("a".repeat(64).as_str()));
+        assert_eq!(current_image_hash(&items, 2), None);
     }
 }

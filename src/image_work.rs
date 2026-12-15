@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::sync::{
     Arc, OnceLock,
     atomic::{AtomicUsize, Ordering},
@@ -6,6 +8,13 @@ use std::sync::{
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
 pub const QUEUE_CAPACITY: usize = 2;
+/// One queue slot stays free for image restoration/copy so thumbnail jobs
+/// cannot fill the queue and make a user restoration fail as busy.
+pub const RESTORE_QUEUE_RESERVE: usize = 1;
+
+pub fn thumbnail_slot_available(free_slots: usize) -> bool {
+    free_slots > RESTORE_QUEUE_RESERVE
+}
 type Work = Box<dyn FnOnce() + Send>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +90,16 @@ impl Executor {
         Ok(result)
     }
 
+    pub fn try_execute_thumbnail<T: Send + 'static>(
+        &self,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<oneshot::Receiver<T>, AdmissionError> {
+        if !thumbnail_slot_available(self.sender.capacity()) {
+            return Err(AdmissionError::Full);
+        }
+        self.try_execute(work)
+    }
+
     pub async fn execute<T: Send + 'static>(
         &self,
         work: impl FnOnce() -> T + Send + 'static,
@@ -121,5 +140,17 @@ impl Executor {
 
     pub async fn admit_capture(&self) -> Result<OwnedSemaphorePermit, AcquireError> {
         self.capture.clone().acquire_owned().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thumbnails_cannot_take_the_reserved_restore_slot() {
+        assert!(!thumbnail_slot_available(0));
+        assert!(!thumbnail_slot_available(RESTORE_QUEUE_RESERVE));
+        assert!(thumbnail_slot_available(RESTORE_QUEUE_RESERVE + 1));
     }
 }

@@ -1,4 +1,6 @@
-use cosmic_clipman::image_work::{AdmissionError, Executor, QUEUE_CAPACITY};
+// SPDX-License-Identifier: Apache-2.0
+
+use cosmic_clipman::image_work::{AdmissionError, Executor, QUEUE_CAPACITY, RESTORE_QUEUE_RESERVE};
 
 #[tokio::test]
 async fn captures_and_thumbnails_share_one_worker_and_bounded_admission() {
@@ -18,9 +20,16 @@ async fn captures_and_thumbnails_share_one_worker_and_bounded_admission() {
         .unwrap();
     started.await.unwrap();
     let mut thumbnails = Vec::new();
-    for index in 0..QUEUE_CAPACITY {
-        thumbnails.push(worker.try_execute(move || index).unwrap());
+    for index in 0..(QUEUE_CAPACITY - RESTORE_QUEUE_RESERVE) {
+        thumbnails.push(worker.try_execute_thumbnail(move || index).unwrap());
     }
+    assert_eq!(
+        worker
+            .try_execute_thumbnail(|| "thumbnail overflow")
+            .unwrap_err(),
+        AdmissionError::Full
+    );
+    let restore = worker.try_execute(|| "restore").unwrap();
     assert_eq!(
         worker.try_execute(|| "overflow").unwrap_err(),
         AdmissionError::Full
@@ -32,6 +41,7 @@ async fn captures_and_thumbnails_share_one_worker_and_bounded_admission() {
     for (index, result) in thumbnails.into_iter().enumerate() {
         assert_eq!(result.await.unwrap(), index);
     }
+    assert_eq!(restore.await.unwrap(), "restore");
     worker.execute(|| ()).await.unwrap().await.unwrap();
     assert_eq!(worker.stats().peak_active, 1);
     assert!(worker.stats().completed > QUEUE_CAPACITY);

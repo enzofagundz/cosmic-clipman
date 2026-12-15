@@ -1,4 +1,6 @@
-use std::io::Cursor;
+// SPDX-License-Identifier: Apache-2.0
+
+use std::io::{Cursor, Read};
 
 use cosmic_clipman::domain::Payload;
 use cosmic_clipman::store::{Insert, Store};
@@ -278,6 +280,47 @@ fn mixed_png_checks_every_supported_text_representation() {
         }))
     });
     assert!(result.is_none());
+}
+
+struct Unreadable;
+
+impl Read for Unreadable {
+    fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("unreadable text offer"))
+    }
+}
+
+#[test]
+fn mixed_offer_fails_closed_on_unreadable_or_oversized_text() {
+    for image_mime in ["image/png", "image/jpeg", "image/webp", "image/gif"] {
+        let offered = [image_mime.into(), "text/plain".into()];
+        assert!(
+            read_offer::<Unreadable>(&offered, |mime| {
+                assert_eq!(mime, "text/plain");
+                Some(Unreadable)
+            })
+            .is_none(),
+            "{image_mime} accepted an unreadable text representation"
+        );
+        assert!(
+            read_offer::<Cursor<Vec<u8>>>(&offered, |mime| {
+                assert_eq!(mime, "text/plain");
+                None
+            })
+            .is_none(),
+            "{image_mime} accepted a missing text representation"
+        );
+    }
+    let offered = ["image/png".into(), "text/plain".into()];
+    let oversized = vec![b'x'; cosmic_clipman::domain::MAX_PAYLOAD_BYTES + 1];
+    assert!(
+        read_offer(&offered, |mime| {
+            assert_eq!(mime, "text/plain");
+            Some(Cursor::new(oversized.clone()))
+        })
+        .is_none(),
+        "image accepted an oversized text representation"
+    );
 }
 
 #[test]

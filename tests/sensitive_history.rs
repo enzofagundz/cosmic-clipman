@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use cosmic_clipman::store::DB_FILE_NAME;
 use cosmic_clipman::store::Store;
 

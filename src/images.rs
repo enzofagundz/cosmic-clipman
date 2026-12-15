@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::io::Cursor;
 use std::sync::Arc;
 
@@ -13,6 +15,8 @@ pub struct Thumbnail {
     pub rgba: Vec<u8>,
 }
 
+/// Immutable proof of a fully validated image; it can be borrowed and reused
+/// by prepared insertion without decoding or hashing again.
 #[derive(Debug)]
 pub struct ValidatedImage {
     input: ImageInput,
@@ -92,10 +96,16 @@ fn reader<'a>(bytes: &'a [u8], mime: &str) -> Result<ImageReader<Cursor<&'a [u8]
 }
 
 pub fn dimensions(bytes: &[u8], mime: &str) -> Result<(u32, u32)> {
-    Ok(inspect_dimensions(bytes, mime)?.0)
+    Ok(inspect_dimensions(bytes, mime)?.dimensions)
 }
 
-fn inspect_dimensions(bytes: &[u8], mime: &str) -> Result<((u32, u32), u64)> {
+struct ImageLayout {
+    dimensions: (u32, u32),
+    frames: u64,
+    webp_animated: bool,
+}
+
+fn inspect_dimensions(bytes: &[u8], mime: &str) -> Result<ImageLayout> {
     if mime == "image/jpeg" && !bytes.ends_with(&[0xff, 0xd9]) {
         return Err(StoreError::InvalidImage("incomplete JPEG image"));
     }
@@ -117,6 +127,7 @@ fn inspect_dimensions(bytes: &[u8], mime: &str) -> Result<((u32, u32), u64)> {
         }
     }
     let mut frames = 1;
+    let mut webp_animated = false;
     if mime == "image/gif" {
         frames = check_gif(bytes)?;
         check_work(dimensions, frames)?;
@@ -128,17 +139,27 @@ fn inspect_dimensions(bytes: &[u8], mime: &str) -> Result<((u32, u32), u64)> {
         {
             return Err(StoreError::InvalidImage("invalid WebP container"));
         }
-        frames = check_webp_chunks(&bytes[12..], dimensions, true)?;
+        let (count, animated) = check_webp_chunks(&bytes[12..], dimensions, true)?;
+        frames = count;
+        webp_animated = animated;
         check_work(dimensions, frames)?;
     }
-    Ok((dimensions, frames))
+    Ok(ImageLayout {
+        dimensions,
+        frames,
+        webp_animated,
+    })
 }
 
 fn u24(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], 0])
 }
 
-fn check_webp_chunks(mut bytes: &[u8], expected: (u32, u32), allow_frames: bool) -> Result<u64> {
+fn check_webp_chunks(
+    mut bytes: &[u8],
+    expected: (u32, u32),
+    allow_frames: bool,
+) -> Result<(u64, bool)> {
     let invalid = || StoreError::InvalidImage("invalid WebP structure or frame dimensions");
     let mut found = false;
     let mut frames = 0;
@@ -175,7 +196,7 @@ fn check_webp_chunks(mut bytes: &[u8], expected: (u32, u32), allow_frames: bool)
                 if left + width > expected.0 || top + height > expected.1 {
                     return Err(invalid());
                 }
-                check_webp_chunks(&payload[16..], (width, height), false)?;
+                let _ = check_webp_chunks(&payload[16..], (width, height), false)?;
                 frames += 1;
                 check_work(expected, frames)?;
                 found = true;
@@ -216,7 +237,7 @@ fn check_webp_chunks(mut bytes: &[u8], expected: (u32, u32), allow_frames: bool)
     if !found || (animated && frames == 0) {
         return Err(invalid());
     }
-    Ok(frames.max(1))
+    Ok((frames.max(1), animated))
 }
 
 fn check_gif(bytes: &[u8]) -> Result<u64> {
@@ -279,29 +300,28 @@ pub fn validate(bytes: Vec<u8>, mime: String) -> Result<ValidatedImage> {
 fn validate_input(input: ImageInput) -> Result<ValidatedImage> {
     let bytes = &input.bytes;
     let mime = &input.mime;
-    let (dimensions, frame_count) = inspect_dimensions(bytes, mime)?;
+    let layout = inspect_dimensions(bytes, mime)?;
+    let dimensions = layout.dimensions;
+    let frame_count = layout.frames;
     let invalid = || StoreError::InvalidImage("invalid compressed image frame");
     let thumbnail = if mime == "image/gif" {
         validate_gif(bytes, dimensions, frame_count)?
-    } else {
-        let frames = match mime.as_str() {
-            "image/webp" => {
-                let mut decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes))
-                    .map_err(|_| invalid())?;
-                decoder.set_limits(limits()).map_err(|_| invalid())?;
-                if decoder.has_animation() {
-                    Some(decoder.into_frames())
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        };
-        if let Some(mut frames) = frames {
+    } else if mime == "image/webp" {
+        let mut decoder =
+            image::codecs::webp::WebPDecoder::new(Cursor::new(&bytes)).map_err(|_| invalid())?;
+        decoder.set_limits(limits()).map_err(|_| invalid())?;
+        if decoder.has_animation() != layout.webp_animated {
+            return Err(invalid());
+        }
+        if layout.webp_animated {
+            let mut frames = decoder.into_frames();
             let mut first = None;
             for count in 1..=frame_count {
                 check_work(dimensions, count)?;
                 let frame = frames.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
+                if frame.buffer().dimensions() != dimensions {
+                    return Err(invalid());
+                }
                 if first.is_none() {
                     first = Some(make_thumbnail(DynamicImage::ImageRgba8(
                         frame.into_buffer(),
@@ -310,8 +330,10 @@ fn validate_input(input: ImageInput) -> Result<ValidatedImage> {
             }
             first.ok_or_else(invalid)?
         } else {
-            make_thumbnail(reader(bytes, mime)?.decode().map_err(|_| invalid())?)
+            make_thumbnail(DynamicImage::from_decoder(decoder).map_err(|_| invalid())?)
         }
+    } else {
+        make_thumbnail(reader(bytes, mime)?.decode().map_err(|_| invalid())?)
     };
     Ok(ValidatedImage {
         input,

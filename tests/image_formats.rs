@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: Apache-2.0
+
 use std::io::Cursor;
 use std::os::unix::fs::PermissionsExt;
 
@@ -206,6 +208,14 @@ fn webp_checks_later_frame_bounds_before_decoding_any_pixels() {
 }
 
 #[test]
+fn webp_animation_flag_must_agree_with_frame_chunks() {
+    let mut bytes = animated_webp();
+    bytes[20] &= !2;
+    assert!(cosmic_clipman::images::dimensions(&bytes, "image/webp").is_err());
+    assert!(cosmic_clipman::images::validate(bytes, "image/webp".into()).is_err());
+}
+
+#[test]
 fn a_truncated_jpeg_is_not_accepted_as_a_new_history_item() {
     let mut truncated = encoded(ImageFormat::Jpeg);
     truncated.truncate(truncated.len() - 2);
@@ -223,6 +233,34 @@ fn a_truncated_jpeg_is_not_accepted_as_a_new_history_item() {
             .count(),
         0
     );
+}
+
+#[test]
+fn jpeg_and_gif_require_their_end_marker_at_the_last_byte() {
+    for (mime, format) in [
+        ("image/jpeg", ImageFormat::Jpeg),
+        ("image/gif", ImageFormat::Gif),
+    ] {
+        let mut bytes = encoded(format);
+        bytes.push(0);
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = Store::open_in(dir.path()).unwrap();
+        assert!(
+            cosmic_clipman::images::dimensions(&bytes, mime).is_err(),
+            "{mime} accepted trailing bytes after its terminator"
+        );
+        assert!(
+            store.insert_image(mime, &bytes, false, 1.0).is_err(),
+            "{mime} accepted trailing bytes after its terminator"
+        );
+        assert_eq!(store.count().unwrap(), 0);
+        assert_eq!(
+            std::fs::read_dir(dir.path().join("images"))
+                .unwrap()
+                .count(),
+            0
+        );
+    }
 }
 
 #[test]

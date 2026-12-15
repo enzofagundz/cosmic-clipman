@@ -17,10 +17,12 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::domain::{
     IMAGE_BUDGET_BYTES, ImageInfo, Item, MAX_PAYLOAD_BYTES, Payload, RETENTION_LIMIT,
+    current_image_hash,
 };
 
 pub const DATA_DIR_NAME: &str = "cosmic-clipman";
 pub const DB_FILE_NAME: &str = "history.db";
+pub const IMAGES_DIR_NAME: &str = "images";
 
 const SCHEMA_VERSION: i64 = 2;
 
@@ -71,7 +73,7 @@ pub enum Insert {
 
 pub struct Store {
     conn: Connection,
-    dir: Option<PathBuf>,
+    images_dir: Option<PathBuf>,
     _lock: Option<fs::File>,
 }
 
@@ -91,13 +93,7 @@ impl ImageDescriptor {
         &self.hash
     }
     pub fn is_current(&self, items: &[Item]) -> bool {
-        items.iter().any(|item| {
-            item.id == self.id
-                && item
-                    .image
-                    .as_ref()
-                    .is_some_and(|image| image.hash == self.hash)
-        })
+        current_image_hash(items, self.id) == Some(self.hash.as_str())
     }
     pub fn load(&self) -> Result<Payload> {
         if !fs::symlink_metadata(&self.path)?.file_type().is_file() {
@@ -150,15 +146,15 @@ impl Store {
             .open(&path)?;
         database.set_permissions(fs::Permissions::from_mode(0o600))?;
         let conn = Connection::open(&path)?;
-        let images = dir.join("images");
+        let images_dir = dir.join(IMAGES_DIR_NAME);
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(&images)?;
-        fs::set_permissions(&images, fs::Permissions::from_mode(0o700))?;
+            .create(&images_dir)?;
+        fs::set_permissions(&images_dir, fs::Permissions::from_mode(0o700))?;
         let store = Store {
             conn,
-            dir: Some(images),
+            images_dir: Some(images_dir),
             _lock: Some(lock),
         };
         store.conn.execute_batch("PRAGMA journal_mode=WAL;")?;
@@ -183,7 +179,7 @@ impl Store {
     pub fn open_in_memory() -> Result<Self> {
         let store = Store {
             conn: Connection::open_in_memory()?,
-            dir: None,
+            images_dir: None,
             _lock: None,
         };
         store.migrate()?;
@@ -285,7 +281,7 @@ impl Store {
         if byte_len > MAX_PAYLOAD_BYTES as u64 {
             return Err(StoreError::InvalidImage("oversized image"));
         }
-        if self.dir.is_none() {
+        if self.images_dir.is_none() {
             return Err(StoreError::NoDataDir);
         }
         let existing: bool = self.conn.query_row(
@@ -324,7 +320,7 @@ impl Store {
         } else {
             Vec::new()
         };
-        let dir = self.dir.as_ref().ok_or(StoreError::NoDataDir)?;
+        let dir = self.images_dir.as_ref().ok_or(StoreError::NoDataDir)?;
         let mut file = tempfile::Builder::new()
             .prefix(".image-")
             .tempfile_in(dir)?;
@@ -405,7 +401,7 @@ impl Store {
     }
 
     fn descriptor(&self, id: i64, image: ImageInfo) -> Result<ImageDescriptor> {
-        let path = image_path(self.dir.as_deref(), &image.hash)?;
+        let path = image_path(self.images_dir.as_deref(), &image.hash)?;
         Ok(ImageDescriptor {
             id,
             hash: image.hash,
@@ -541,7 +537,7 @@ impl Store {
             .query_map([], |row| row.get(0))?
             .collect::<std::result::Result<Vec<String>, _>>()?;
         for hash in hashes {
-            let path = image_path(self.dir.as_deref(), &hash)?;
+            let path = image_path(self.images_dir.as_deref(), &hash)?;
             match fs::remove_file(path) {
                 Ok(()) => {}
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
@@ -556,16 +552,16 @@ impl Store {
     }
 
     fn recover_image_files(&self) -> Result<()> {
-        let Some(dir) = &self.dir else {
+        let Some(images_dir) = &self.images_dir else {
             return Ok(());
         };
-        for entry in fs::read_dir(dir)? {
+        for entry in fs::read_dir(images_dir)? {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else {
                 continue;
             };
-            let hash = name.len() == 64 && name.bytes().all(|byte| byte.is_ascii_hexdigit());
+            let hash = is_content_hash(name);
             if !hash && !name.starts_with(".image-") {
                 continue;
             }
@@ -608,11 +604,15 @@ fn queue_delete(conn: &Connection, ids: &[i64]) -> Result<usize> {
     Ok(removed)
 }
 
-fn image_path(dir: Option<&Path>, hash: &str) -> Result<PathBuf> {
-    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+fn is_content_hash(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn image_path(images_dir: Option<&Path>, hash: &str) -> Result<PathBuf> {
+    if !is_content_hash(hash) {
         return Err(StoreError::InvalidImage("invalid image hash"));
     }
-    Ok(dir.ok_or(StoreError::NoDataDir)?.join(hash))
+    Ok(images_dir.ok_or(StoreError::NoDataDir)?.join(hash))
 }
 
 fn row_to_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<Item> {

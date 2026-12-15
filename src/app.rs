@@ -20,11 +20,12 @@ use futures::{SinkExt, StreamExt};
 use crate::dbus::{self, IpcRequest};
 use crate::domain::{self, Item, RETENTION_LIMIT, SENSITIVE_TIMEOUT_SECS};
 use crate::fl;
-use crate::image_work::{AdmissionError, Executor, QUEUE_CAPACITY};
+use crate::image_work::{AdmissionError, Executor};
 use crate::inject;
 use crate::notify;
 use crate::paste::{self, Decision};
 use crate::store::{ImageDescriptor, Insert, Store};
+use crate::thumbnails::{Loaded, Thumbnails};
 use crate::watcher::{self, ClipEvent, Shared};
 
 const POPUP_MAX_HEIGHT: f32 = 640.0;
@@ -38,9 +39,8 @@ pub struct App {
     popup: Option<Id>,
     store: Option<Store>,
     items: Vec<Item>,
-    thumbnails: HashMap<i64, (String, cosmic::iced::widget::image::Handle)>,
-    thumbnail_pending: HashMap<i64, String>,
-    thumbnail_failed: HashMap<i64, String>,
+    thumbnails: HashMap<i64, cosmic::iced::widget::image::Handle>,
+    thumbnail_state: Thumbnails,
     image_worker: Executor,
     query: String,
     search_id: widget::Id,
@@ -104,19 +104,9 @@ impl App {
             match store.list(RETENTION_LIMIT) {
                 Ok(items) => {
                     self.items = items;
-                    let live: HashMap<i64, &str> = self
-                        .items
-                        .iter()
-                        .filter_map(|item| {
-                            item.image
-                                .as_ref()
-                                .map(|image| (item.id, image.hash.as_str()))
-                        })
-                        .collect();
+                    self.thumbnail_state.retain_current(&self.items);
                     self.thumbnails
-                        .retain(|id, (hash, _)| live.get(id).is_some_and(|live| *live == hash));
-                    self.thumbnail_failed
-                        .retain(|id, hash| live.get(id).is_some_and(|live| *live == hash));
+                        .retain(|id, _| self.thumbnail_state.is_ready_id(*id));
                 }
                 Err(err) => self.status = Some(err.to_string()),
             }
@@ -133,18 +123,7 @@ impl App {
         let Some(store) = &self.store else {
             return Task::none();
         };
-        let ids = self
-            .items
-            .iter()
-            .filter(|item| item.image.is_some())
-            .map(|item| item.id)
-            .filter(|id| {
-                !self.thumbnails.contains_key(id)
-                    && !self.thumbnail_pending.contains_key(id)
-                    && !self.thumbnail_failed.contains_key(id)
-            })
-            .take((QUEUE_CAPACITY + 1).saturating_sub(self.thumbnail_pending.len()))
-            .collect::<Vec<_>>();
+        let ids = self.thumbnail_state.candidates(&self.items);
         let mut requests = Vec::new();
         for id in ids {
             let descriptor = match store.image_descriptor(id) {
@@ -157,11 +136,10 @@ impl App {
             let source = descriptor.clone();
             match self
                 .image_worker
-                .try_execute(move || source.thumbnail().map_err(|err| err.to_string()))
+                .try_execute_thumbnail(move || source.thumbnail().map_err(|err| err.to_string()))
             {
                 Ok(result) => {
-                    self.thumbnail_pending
-                        .insert(id, descriptor.hash().to_owned());
+                    self.thumbnail_state.mark_pending(id, descriptor.hash());
                     requests.push(cosmic::task::future(async move {
                         let result = result
                             .await
@@ -179,22 +157,14 @@ impl App {
         Task::batch(requests)
     }
 
-    fn cache_thumbnail(&mut self, id: i64, hash: &str, thumbnail: crate::images::Thumbnail) {
-        if self.items.iter().any(|item| {
-            item.id == id && item.image.as_ref().is_some_and(|image| image.hash == hash)
-        }) {
-            self.thumbnails.insert(
-                id,
-                (
-                    hash.to_owned(),
-                    cosmic::iced::widget::image::Handle::from_rgba(
-                        thumbnail.width,
-                        thumbnail.height,
-                        thumbnail.rgba,
-                    ),
-                ),
-            );
-        }
+    fn thumbnail_handle(
+        thumbnail: &crate::images::Thumbnail,
+    ) -> cosmic::iced::widget::image::Handle {
+        cosmic::iced::widget::image::Handle::from_rgba(
+            thumbnail.width,
+            thumbnail.height,
+            thumbnail.rgba.clone(),
+        )
     }
 
     /// Items matching the current search, in display order.
@@ -401,6 +371,9 @@ impl App {
         let Some(item) = self.item(id) else {
             return;
         };
+        if !item.can_toggle_pin() {
+            return;
+        }
         if let Some(store) = &mut self.store
             && let Err(err) = store.set_pin(id, !item.pinned)
         {
@@ -443,13 +416,10 @@ impl App {
                 self.move_selection(-1);
                 Task::none()
             }
-            Key::Named(Named::Enter) => {
-                let Some(id) = self.selected_id() else {
-                    return Task::none();
-                };
-                let task = self.copy_task(id, true);
-                Task::batch(vec![self.close_popup(), task])
-            }
+            Key::Named(Named::Enter) => match self.selected_id() {
+                Some(id) => self.copy_task(id, true),
+                None => Task::none(),
+            },
             Key::Named(Named::Delete) => {
                 if let Some(id) = self.selected_id() {
                     self.delete(id);
@@ -505,8 +475,7 @@ impl cosmic::Application for App {
             store,
             items: Vec::new(),
             thumbnails: HashMap::new(),
-            thumbnail_pending: HashMap::new(),
-            thumbnail_failed: HashMap::new(),
+            thumbnail_state: Thumbnails::default(),
             image_worker: Executor::shared(),
             query: String::new(),
             search_id: widget::Id::new("clipman-search"),
@@ -566,7 +535,7 @@ impl cosmic::Application for App {
                         let thumbnail = self
                             .thumbnails
                             .get(&item.id)
-                            .map(|(_, handle)| {
+                            .map(|handle| {
                                 widget::image(handle.clone())
                                     .width(Length::Fixed(48.0))
                                     .height(Length::Fixed(48.0))
@@ -636,12 +605,19 @@ impl cosmic::Application for App {
 
         let mut actions: Vec<Element<'_, Message>> = Vec::new();
         if let Some(id) = selected_id {
-            let pinned = self.item(id).is_some_and(|item| item.pinned);
-            actions.push(
-                widget::button::standard(if pinned { fl!("unpin") } else { fl!("pin") })
+            if let Some(item) = self.item(id)
+                && item.can_toggle_pin()
+            {
+                actions.push(
+                    widget::button::standard(if item.pinned {
+                        fl!("unpin")
+                    } else {
+                        fl!("pin")
+                    })
                     .on_press(Message::TogglePin(Some(id)))
                     .into(),
-            );
+                );
+            }
             actions.push(
                 widget::button::standard(fl!("copy"))
                     .on_press(Message::Copy(Some(id)))
@@ -789,11 +765,16 @@ impl cosmic::Application for App {
                             });
                         self.reload();
                         match inserted {
-                            Ok(Insert::New(id) | Insert::Bumped(id)) => self.cache_thumbnail(
-                                id,
-                                validated.hash(),
-                                validated.thumbnail().clone(),
-                            ),
+                            Ok(Insert::New(id) | Insert::Bumped(id)) => {
+                                if self.thumbnail_state.mark_ready(
+                                    &self.items,
+                                    id,
+                                    validated.hash(),
+                                ) {
+                                    self.thumbnails
+                                        .insert(id, Self::thumbnail_handle(validated.thumbnail()));
+                                }
+                            }
                             Ok(Insert::Skipped) => {}
                             Err(err) => self.status = Some(err),
                         }
@@ -871,22 +852,24 @@ impl cosmic::Application for App {
             Message::PasteFailureNotified => {}
             Message::ThumbnailLoaded(descriptor, result) => {
                 let id = descriptor.id();
-                if self
-                    .thumbnail_pending
-                    .get(&id)
-                    .is_some_and(|hash| hash == descriptor.hash())
-                {
-                    self.thumbnail_pending.remove(&id);
-                }
-                if descriptor.is_current(&self.items) {
-                    match result {
-                        Ok(thumbnail) => self.cache_thumbnail(id, descriptor.hash(), thumbnail),
-                        Err(err) => {
-                            self.thumbnail_failed
-                                .insert(id, descriptor.hash().to_owned());
+                match self.thumbnail_state.finish(
+                    &self.items,
+                    id,
+                    descriptor.hash(),
+                    result.is_ok(),
+                ) {
+                    Loaded::Accept => {
+                        if let Ok(thumbnail) = result {
+                            self.thumbnails
+                                .insert(id, Self::thumbnail_handle(&thumbnail));
+                        }
+                    }
+                    Loaded::Failed => {
+                        if let Err(err) = result {
                             self.status = Some(err);
                         }
                     }
+                    Loaded::Stale => {}
                 }
                 return self.request_thumbnails();
             }
