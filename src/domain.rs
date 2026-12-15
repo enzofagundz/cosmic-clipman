@@ -95,7 +95,7 @@ impl Item {
 }
 
 /// The hash an image row still has in the current history, if any.
-pub fn current_image_hash<'a>(items: &'a [Item], id: i64) -> Option<&'a str> {
+pub fn current_image_hash(items: &[Item], id: i64) -> Option<&str> {
     items
         .iter()
         .find(|item| item.id == id)

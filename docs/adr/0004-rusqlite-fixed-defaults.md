@@ -97,10 +97,14 @@ sensitive timeout.
   paths. Reading regular files, bounded hashing, decoding and image restoration
   run on the image executor, without sharing SQLite with worker threads.
   Thumbnail capture and admission decisions live in a pure tracker outside
-  iced. It requests only current image rows and retains cached, pending and
-  failed entries only while they match the current item ID and content hash;
-  superseded or deleted rows cannot repopulate the cache. There is no separate
-  numeric thumbnail quota: pending work is bounded by the executor queue.
+  iced. It requests only current image rows and retains cached and failed
+  entries only while they match the current item ID and content hash;
+  superseded or deleted rows cannot repopulate the cache. At most queue
+  capacity plus one (three) thumbnail descriptors stay pending in the UI,
+  including results awaiting delivery; this limit is derived from the
+  executor's one active job plus two queued slots, not an independent numeric
+  quota. Pending descriptors for deleted or replaced items remain counted
+  until their result is delivered, then are released and discarded as stale.
   Thumbnails may use queue slots but leave one queue slot reserved for image
   restoration/copy, so thumbnails cannot make a restoration fail as busy.
   Restoration admission is immediate, never an unbounded wait; if non-thumbnail
